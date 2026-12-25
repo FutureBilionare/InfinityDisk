@@ -1229,6 +1229,15 @@ impl Engine {
         Ok(false)
     }
 
+    pub(crate) async fn telegram_clonador(&self) -> Result<Arc<TelegramStorage>, String> {
+        self.rt
+            .lock()
+            .await
+            .tg
+            .clone()
+            .ok_or_else(|| "Conecte ao Telegram primeiro.".to_string())
+    }
+
     /// Lista conversas disponiveis na conta (excluindo canais ja geridos como pastas).
     ///
     /// # Errors

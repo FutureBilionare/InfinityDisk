@@ -22,6 +22,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
       <span>Painel</span>
     </button>
+    <button class="nav" data-tela="clonador">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>
+      <span>Clonador</span>
+    </button>
     <button class="nav" data-tela="opcoes">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
       <span>Opções</span>
@@ -191,6 +195,48 @@
   </section>
 
   <!-- Opções (compacta, sem scroll) -->
+  <section id="telaClonador" class="tela oculto">
+    <div class="cl-bar"><h2>Meus chats</h2>
+      <button id="clRefresh">Atualizar</button><button id="clClear">Limpar histórico</button>
+    </div>
+    <input id="clBusca" type="search" placeholder="Buscar por nome ou ID" aria-label="Buscar conversas">
+    <div id="clChats"></div>
+    <div class="cl-bar"><strong id="clStatus" role="status">Selecione uma origem</strong>
+      <button id="clPause" hidden>Pausar</button><button id="clStop" hidden>Cancelar</button>
+    </div>
+    <progress id="clProgress" max="1" value="0"></progress>
+    <div id="clLog" role="log"></div>
+    <dialog id="clDialog">
+      <form id="clForm">
+        <aside><small>Origem da clonagem</small><b id="clAvatar"></b><strong id="clSource"></strong>
+          <button id="clBack" type="button">Voltar</button></aside>
+        <div>
+          <h2>Escolha o destino</h2>
+          <p>O Telegram vai encaminhar da mensagem mais antiga à mais recente, com a hora do novo envio. Participantes do destino poderão ver a origem.</p>
+          <div class="cl-modes">
+            <button type="button" data-mode="novo"><b>＋</b>Criar canal ou grupo</button>
+            <button type="button" data-mode="existente"><b>▣</b>Usar chat existente</button>
+            <button type="button" data-mode="topico"><b>☷</b>Clonar em tópico</button>
+          </div>
+          <div class="cl-bar">
+            <select id="clTipo" aria-label="Tipo de destino"><option value="canal">Canal privado</option><option value="grupo">Grupo privado</option></select>
+            <input id="clNome" maxlength="128" required aria-label="Nome do novo destino">
+            <select id="clTarget" required aria-label="Conversa de destino"></select>
+            <input id="clTopic" type="number" min="1" max="2147483647" required placeholder="ID do tópico" aria-label="ID do tópico">
+          </div>
+          <strong>Pausas por mensagens enviadas</strong>
+          <div class="cl-pauses">
+            <label>5 s a cada <input type="number" min="1" required value="60" id="clShort"></label>
+            <label>30 s a cada <input type="number" min="2" required value="300" id="clMedium"></label>
+            <label><input type="number" min="1" max="60" required value="2" id="clMinutes"> min a cada <input type="number" min="3" required value="1200" id="clLong"></label>
+          </div>
+          <small id="clError" role="alert"></small>
+          <button class="cl-action" type="submit">Iniciar clonagem →</button>
+        </div>
+      </form>
+    </dialog>
+  </section>
+
   <section id="telaOpcoes" class="tela tela-opcoes oculto">
     <div class="opcoes-head">
       <h1>Opções</h1>
@@ -313,5 +359,6 @@
 </main>
 <script src="tauri-bridge.js"></script>
 <script type="module" src="app.js"></script>
+<script type="module" src="clonador.js"></script>
 </body>
 </html>

@@ -2,6 +2,8 @@
 //! `grammers-session`, `grammers-tl-types`), cache de previas em disco e backend em memoria
 //! para testes ponta a ponta.
 
+pub(crate) mod clonador;
+
 use crate::cifra::{aplicar_ctr, aplicar_ctr_em_lugar, novo_cifrador, CifradorFluxo};
 use crate::config::CanalConfig;
 use crate::index_store::{ChatRef, IndiceJson, Parte};
@@ -1339,10 +1341,19 @@ impl TelegramStorage {
     }
 
     async fn criar_canal_interno(&self, titulo: &str, sobre: &str) -> Result<ChatRef, String> {
+        self.criar_destino(titulo, sobre, false).await
+    }
+
+    async fn criar_destino(
+        &self,
+        titulo: &str,
+        sobre: &str,
+        grupo: bool,
+    ) -> Result<ChatRef, String> {
         let titulo_limpo: String = titulo.chars().take(128).collect();
         let req = tl::functions::channels::CreateChannel {
-            broadcast: true,
-            megagroup: false,
+            broadcast: !grupo,
+            megagroup: grupo,
             for_import: false,
             forum: false,
             title: titulo_limpo,

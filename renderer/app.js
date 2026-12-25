@@ -85,7 +85,7 @@ function render(s) {
     if (s.status === 'aguardando-qr') qrPedido = true;
   } else {
     qrPedido = false;
-    mostrar({ painel: 'telaPainel', opcoes: 'telaOpcoes' }[telaAtual] || 'telaPainel');
+    mostrar({ painel: 'telaPainel', clonador: 'telaClonador', opcoes: 'telaOpcoes' }[telaAtual] || 'telaPainel');
     renderSync(s.sync);
     if (!conversas && !convsCarregando) carregarConversas();
   }

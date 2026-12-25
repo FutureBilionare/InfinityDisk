@@ -1,4 +1,5 @@
 const _ID_CMDS = {
+  chatsClone: "chats_clone", clonar: "clonar", controlarClone: "controlar_clone",
   estado: "estado", enviarCodigo: "enviar_codigo", entrar: "entrar", senha: "senha",
   qrIniciar: "qr_iniciar", qrCancelar: "qr_cancelar", pararReconexao: "parar_reconexao",
   limparPrevias: "limpar_previas", montar: "montar", desmontar: "desmontar",
@@ -137,6 +138,7 @@ function _idRegistrarEspeciais(api, invoke, listen) {
     return trocarCifra({ atual: String(atual), nova: String(nova) });
   };
   api.mostrarBannerAtualizacao = (info) => _idAtualizarBanner(info, true);
+  api.aoClonar = (fn) => listen("clonagem", (e) => fn(...e.payload));
   api.aoErro = (fn) => listen("erro", (e) => fn(e.payload));
   api.aoAtualizar = (fn) => listen("atualizacao", (e) => fn(e.payload));
   api.aoMudarEstado = (fn) => listen("estado", (e) => {

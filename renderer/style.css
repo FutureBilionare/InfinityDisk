@@ -907,3 +907,53 @@ details summary { cursor: pointer; color: var(--accent); font-size: 13px; margin
 }
 .upd-barra { height: 6px; background: #1e1e24; }
 .upd-barra i { transition: width .18s ease-out; }
+
+/* Clonador */
+#telaClonador {
+  --violeta: #c39aff;
+  height: calc(100vh - 36px);
+  min-height: 510px;
+  gap: 10px;
+  background: radial-gradient(ellipse at 80% 34%, #42156155, transparent 65%);
+}
+#telaClonador [hidden] { display: none; }
+#telaClonador h2 { margin: 0; font-size: 24px; }
+#telaClonador .cl-bar h2 { color: var(--violeta); }
+.cl-bar, .cl-row, .cl-modes, .cl-pauses, #clForm { display: flex; align-items: center; gap: 12px; }
+.cl-bar h2, .cl-bar strong, .cl-row strong { flex: 1; overflow-wrap: anywhere; }
+#telaClonador button {
+  font: inherit; font-weight: 600; cursor: pointer;
+  background: #19151f; color: #efdcff; border: 1px solid #493557;
+  padding: 9px 15px; border-radius: 8px;
+}
+#telaClonador button:hover, #telaClonador button[aria-pressed=true] { background: #362044; border-color: #a770e9; }
+#telaClonador .cl-action { color: white; padding-inline: 28px; background: #833dcc; border-color: #ab6bec; }
+#telaClonador .cl-action:hover { background: #9952e4; }
+#telaClonador button:disabled { opacity: .45; cursor: default; }
+#telaClonador input:focus, #telaClonador select:focus { border-color: var(--violeta); box-shadow: none; }
+#clChats { overflow: auto; flex: 1; }
+.cl-row { background: #151318d9; border-radius: 12px; margin-bottom: 8px; padding: 13px 18px; }
+.cl-row b, #clAvatar { display: grid; place-items: center; background: linear-gradient(140deg,#7838a1,#24172e); border-radius: 50%; width: 42px; height: 42px; }
+.cl-row small { display: block; color: #afa5ba; font-weight: normal; margin-top: 4px; }
+#clLog { height: 106px; overflow: auto; background: #0d0910; border: 1px solid #392646; border-radius: 8px; color: #c89bfe; font: 12px/1.6 monospace; padding: 8px 12px; overflow-wrap: anywhere; }
+#clProgress { width: 100%; height: 5px; accent-color: #b567ff; }
+#clDialog { width: min(94vw, 930px); background: #0e0d10; color: white; border: 1px solid #674184; padding: 22px; border-radius: 18px; }
+#clDialog::backdrop { background: #060309cc; backdrop-filter: blur(5px); }
+#clForm { align-items: stretch; gap: 24px; }
+#clForm aside { flex: 0 0 22%; text-align: center; background: #19161d; padding: 18px; border-radius: 14px; color: var(--violeta); overflow-wrap: anywhere; }
+#clAvatar { width: 86px; height: 86px; font-size: 28px; margin: 24px auto; }
+#clSource { display: block; color: white; margin-bottom: 32px; }
+#clForm > div { flex: 1; min-width: 0; }
+#clForm p { color: #bbb2c5; }
+.cl-modes button { flex: 1; text-align: left; align-self: stretch; }
+.cl-modes b { display: block; color: var(--violeta); font-size: 23px; }
+#clForm .cl-bar { margin: 16px 0 22px; }
+#clForm .cl-bar > * { min-width: 0; }
+#clTipo, #clTopic { max-width: 165px; }
+.cl-pauses { margin: 10px 0 20px; flex-wrap: wrap; }
+.cl-pauses input[type=number] { width: 73px; padding: 7px; }
+#clError { display: block; color: #ff96a8; margin: 12px 0; }
+#clForm .cl-action { width: 100%; }
+#clForm label { flex-direction: row; align-items: center; }
+#clNome, #clTarget { flex: 1; }
+#clForm .cl-pauses { justify-content: space-between; }

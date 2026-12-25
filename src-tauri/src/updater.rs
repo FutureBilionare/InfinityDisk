@@ -272,23 +272,31 @@ async fn baixar_e_reiniciar(
     let info_prog = info.clone();
     let mut baixado = 0u64;
     let mut ultimo_pct = 255u8;
-    upd.download_and_install(
-        move |chunk_len, total_opt| {
-            baixado = baixado.saturating_add(chunk_len as u64);
-            let pct = total_opt.filter(|&t| t > 0).map_or(0, |t| {
-                u8::try_from((baixado.saturating_mul(100) / t).min(100)).unwrap_or(100)
-            });
-            if pct != ultimo_pct {
-                ultimo_pct = pct;
-                let mut st = info_prog.clone();
-                st.progresso_pct = pct;
-                let _ = app_prog.emit("atualizacao", &st);
-            }
-        },
-        || {},
-    )
-    .await
-    .map_err(|e| format!("Falha ao baixar/instalar atualizacao: {e}"))?;
+    let bytes = upd
+        .download(
+            move |chunk_len, total_opt| {
+                baixado = baixado.saturating_add(chunk_len as u64);
+                let pct = total_opt.filter(|&t| t > 0).map_or(0, |t| {
+                    u8::try_from((baixado.saturating_mul(100) / t).min(100)).unwrap_or(100)
+                });
+                if pct != ultimo_pct {
+                    ultimo_pct = pct;
+                    let mut st = info_prog.clone();
+                    st.progresso_pct = pct;
+                    let _ = app_prog.emit("atualizacao", &st);
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Falha ao baixar/instalar atualizacao: {e}"))?;
+    // The Windows installer must be able to overwrite vendor/rclone.exe.
+    if cfg!(windows) {
+        use tauri::Manager;
+        app.state::<crate::AppState>().engine.unmount().await;
+    }
+    upd.install(bytes)
+        .map_err(|e| format!("Falha ao instalar atualização: {e}"))?;
     info.baixando = false;
     info.progresso_pct = 100;
     let _ = app.emit("atualizacao", &info);

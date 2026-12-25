@@ -704,6 +704,7 @@ impl Mounter {
         let args = montar_args_rclone(opts, &self.cache_dir, &empty_conf, is_linux);
         let mut cmd = Command::new(rclone_bin);
         cmd.args(&args)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -810,17 +811,8 @@ impl Mounter {
             }
         }
         if let Some(mut ch) = self.child.take() {
-            let pid = ch.id();
             let _ = ch.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(3), ch.wait()).await;
-            if cfg!(windows) {
-                if let Some(p) = pid {
-                    let mut tk = Command::new("taskkill");
-                    tk.args(["/PID", &p.to_string(), "/T", "/F"]);
-                    ocultar_janela_win(&mut tk);
-                    let _ = tk.status().await;
-                }
-            }
         }
     }
 }

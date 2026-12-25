@@ -30,7 +30,7 @@ use tauri::WindowEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use telegram::ConversaTg;
+use telegram::{clonador, ConversaTg};
 use updater::InfoAtualizacao;
 
 /// Estado gerenciado pelo runtime Tauri contendo a instancia compartilhada do motor Rust.
@@ -141,6 +141,32 @@ async fn letras(state: State<'_, AppState>) -> Result<Vec<String>, String> {
 async fn backup(state: State<'_, AppState>) -> Result<bool, String> {
     state.engine.backup_now().await?;
     Ok(true)
+}
+
+#[tauri::command]
+async fn chats_clone(state: State<'_, AppState>) -> Result<Vec<ConversaTg>, String> {
+    state
+        .engine
+        .telegram_clonador()
+        .await?
+        .listar_conversas()
+        .await
+}
+
+#[tauri::command]
+async fn clonar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    controle: State<'_, clonador::Controle>,
+    payload: clonador::Pedido,
+) -> Result<(), String> {
+    let tg = state.engine.telegram_clonador().await?;
+    clonador::executar(&tg, &controle, &app, payload).await
+}
+
+#[tauri::command]
+fn controlar_clone(controle: State<'_, clonador::Controle>, payload: String) -> Result<(), String> {
+    controle.definir(&payload)
 }
 
 #[tauri::command]
@@ -475,6 +501,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(clonador::Controle::default())
         .manage(AppState { engine })
         .setup(move |app| {
             garantir_icone_desktop_linux();
@@ -500,6 +527,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             estado,
+            chats_clone,
+            clonar,
+            controlar_clone,
             enviar_codigo,
             entrar,
             senha,
