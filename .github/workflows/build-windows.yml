@@ -66,7 +66,7 @@ jobs:
           node build/definir-chave.js "$env:INFINITYDISK_API_ID" "$env:INFINITYDISK_API_HASH"
 
       - name: Build Windows installer and portable exe
-        run: npm run dist
+        run: node build/limpar-dist.js && npx electron-builder --win nsis portable --publish never && node build/limpar-dist.js
 
       - name: Prepare fixed download names
         shell: pwsh
@@ -81,6 +81,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item $inst "release\InfinityDisk-Instalador.exe" -Force
           Copy-Item $port "release\InfinityDisk-Portatil.exe" -Force
+          git archive --format=tar.gz -o release\InfinityDisk-$v-linux.tar.gz HEAD
           Get-ChildItem release | Format-Table Name, Length
 
       - name: Upload workflow artifacts
@@ -99,3 +100,4 @@ jobs:
           files: |
             release/InfinityDisk-Instalador.exe
             release/InfinityDisk-Portatil.exe
+            release/InfinityDisk-0.10.0-linux.tar.gz

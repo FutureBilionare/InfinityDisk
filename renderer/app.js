@@ -124,7 +124,7 @@ function render(s) {
   renderCifra(s.cifra);
 
   const at = $('atividade');
-  if (!s.activity.length) at.innerHTML = '<p class="vazio">Nenhuma transferência ativa</p><div class="barra"><i style="width:0%"></i></div>';
+  if (!s.activity.length) at.innerHTML = '<p class="vazio">Nenhuma transferência ativa</p><div class="barra idle"><i></i></div>';
   else {
     at.innerHTML = '';
     for (const a of s.activity) {

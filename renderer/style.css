@@ -412,6 +412,7 @@ button:disabled { opacity: .5; cursor: wait; }
 
 .barra { height: 6px; background: #1a1a1a; border-radius: 99px; overflow: hidden; }
 .barra i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+.barra.idle i { width: 0; }
 .barra i.anda { width: 30%; animation: anda 1.4s ease-in-out infinite; }
 @keyframes anda { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
 
