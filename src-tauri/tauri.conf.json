@@ -25,10 +25,19 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/FutureBilionare/InfinityDisk/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
   }
 }
