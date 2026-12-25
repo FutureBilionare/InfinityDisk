@@ -2,11 +2,52 @@
 // Monta o servidor WebDAV local como letra de unidade.
 // Modo principal: rclone + WinFsp (rápido, com cache, sem limite de tamanho).
 // Modo reserva: cliente WebDAV nativo do Windows (net use) — limite de 50 MB por arquivo.
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
+const IS_LINUX = process.platform === 'linux';
+const DEFAULT_LINUX_MOUNT = path.join(os.homedir(), 'InfinityDisk');
+
+function findRclone(hint) {
+  if (hint && fs.existsSync(hint)) return hint;
+  if (!IS_LINUX) return hint;
+  for (const c of ['/usr/bin/rclone', '/usr/local/bin/rclone', path.join(os.homedir(), '.local/bin/rclone')]) {
+    if (fs.existsSync(c)) return c;
+  }
+  try {
+    const out = execFileSync('which', ['rclone'], { encoding: 'utf8' }).trim();
+    if (out) return out;
+  } catch {}
+  return 'rclone';
+}
+
+function findFusermount() {
+  for (const c of ['fusermount3', 'fusermount']) {
+    try {
+      const out = execFileSync('which', [c], { encoding: 'utf8' }).trim();
+      if (out) return out;
+    } catch {}
+  }
+  return null;
+}
+
+function isLinuxMount(target) {
+  try {
+    const norm = path.resolve(target);
+    const mounts = fs.readFileSync('/proc/mounts', 'utf8');
+    return mounts.split('\n').some((line) => {
+      const parts = line.split(' ');
+      return parts[1] && parts[1].replace(/\\040/g, ' ') === norm;
+    });
+  } catch {
+    return false;
+  }
+}
+
 function winfspInstalled() {
+  if (IS_LINUX) return !!findFusermount() && fs.existsSync(findRclone());
   const candidates = [
     'C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll',
     'C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll',
@@ -16,14 +57,18 @@ function winfspInstalled() {
 
 // IMPORTANTE: nunca usar fs.*Sync em letras de unidade — este mesmo processo serve
 // os arquivos da unidade montada e uma chamada síncrona trava tudo (deadlock).
-const driveExists = (L) => new Promise((resolve) => {
-  let done = false;
-  const finish = (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } };
-  const t = setTimeout(() => finish(true), 3000); // sem resposta = considera ocupada
-  fs.promises.access(`${L}:\\`).then(() => finish(true), (e) => finish(e.code !== 'ENOENT'));
-});
+const driveExists = (L) => {
+  if (IS_LINUX) return Promise.resolve(isLinuxMount(L || DEFAULT_LINUX_MOUNT));
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; clearTimeout(t); resolve(v); } };
+    const t = setTimeout(() => finish(true), 3000); // sem resposta = considera ocupada
+    fs.promises.access(`${L}:\\`).then(() => finish(true), (e) => finish(e.code !== 'ENOENT'));
+  });
+};
 
 async function freeLetters(skip) {
+  if (IS_LINUX) return [DEFAULT_LINUX_MOUNT];
   const letters = [];
   for (let c = 68; c <= 90; c++) letters.push(String.fromCharCode(c));
   const used = await Promise.all(letters.map((L) => (L === skip ? true : driveExists(L))));
@@ -77,44 +122,69 @@ class Mounter {
 
   _emptyConf() { const p = path.join(this.cacheDir, 'rclone-vazio.conf'); if (!fs.existsSync(p)) fs.writeFileSync(p, ''); return p; }
 
-  hasRclone() { return fs.existsSync(this.rclonePath); }
+  hasRclone() { const p = findRclone(this.rclonePath); return fs.existsSync(p); }
 
   async mount({ letter, port, token, label, cacheSizeGB, comCache }) {
+    if (IS_LINUX) {
+      const target = (letter && path.isAbsolute(String(letter))) ? path.resolve(String(letter)) : DEFAULT_LINUX_MOUNT;
+      if (isLinuxMount(target)) {
+        // Se for um mount FUSE órfão/morto (Transport endpoint is not connected), limpa automaticamente
+        const vivo = await fs.promises.stat(target).then(() => true, (e) => e.code !== 'ENOTCONN' && e.code !== 'EIO');
+        if (!vivo) {
+          const fm = findFusermount();
+          if (fm) {
+            this.log('Mount FUSE antigo detectado em', target, '— limpando automaticamente.');
+            await this._run(fm, ['-uz', target]);
+            await sleep(300);
+          }
+        }
+      }
+      if (isLinuxMount(target)) throw new Error(`A pasta ${target} já está montada.`);
+      const rcloneBin = findRclone(this.rclonePath);
+      if (!fs.existsSync(rcloneBin)) {
+        throw new Error('rclone não encontrado. Instale no Kubuntu com: sudo apt install rclone fuse3');
+      }
+      if (!findFusermount()) {
+        throw new Error('fusermount3/fusermount não encontrado. Instale com: sudo apt install fuse3');
+      }
+      fs.mkdirSync(target, { recursive: true });
+      return this._mountRclone({ letter: target, port, token, label, cacheSizeGB, comCache, rcloneBin });
+    }
     letter = String(letter || 'T').replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 1) || 'T';
     if (await driveExists(letter)) throw new Error(`A letra ${letter}: já está em uso. Escolha outra.`);
-    if (this.hasRclone() && winfspInstalled()) return this._mountRclone({ letter, port, token, label, cacheSizeGB, comCache });
+    if (this.hasRclone() && winfspInstalled()) return this._mountRclone({ letter, port, token, label, cacheSizeGB, comCache, rcloneBin: this.rclonePath });
     if (!winfspInstalled()) this.log('WinFsp não encontrado — usando modo nativo do Windows (limite de 50 MB por arquivo).');
     return this._mountNetUse({ letter, port });
   }
 
-  async _mountRclone({ letter, port, token, label, cacheSizeGB, comCache }) {
+  async _mountRclone({ letter, port, token, label, cacheSizeGB, comCache, rcloneBin }) {
     fs.mkdirSync(this.cacheDir, { recursive: true });
+    const mountTarget = IS_LINUX ? letter : `${letter}:`;
     const args = [
-      'mount', ':webdav:', `${letter}:`,
+      'mount', ':webdav:', mountTarget,
       `--webdav-url=http://127.0.0.1:${port}/`,
       `--webdav-bearer-token=${token}`,
       '--webdav-vendor=other',
-      // Padrão: envio direto (cache desligado). A cópia do Windows vai direto para o Telegram, sem gravar
+      // Padrão: envio direto (cache desligado). A cópia vai direto para o Telegram, sem gravar
       // nada no disco local. "Com cache" (opção) guarda cópias no disco e permite editar arquivos na unidade.
       ...(comCache ? ['--vfs-cache-mode=full', `--vfs-cache-max-size=${cacheSizeGB || 10}G`, '--vfs-cache-max-age=168h', '--vfs-write-back=3s'] : ['--vfs-cache-mode=off']),
       '--vfs-read-chunk-size=16M',
       '--vfs-read-chunk-size-limit=256M',
       '--buffer-size=1M', // ícones/miniaturas leem pouco: não puxar 16 MB adiantados de cada arquivo
-      '--dir-cache-time=10s',
+      '--dir-cache-time=2s',
       '--poll-interval=0',
       '--timeout=2h',
       '--contimeout=30s',
       '--low-level-retries=20',
       '--transfers=2',
       `--cache-dir=${this.cacheDir}`,
-      `--volname=${label || 'InfinityDisk'}`,
-      '-o', 'FileSystemName=InfinityDisk',
+      ...(IS_LINUX ? [] : [`--volname=${label || 'InfinityDisk'}`, '-o', 'FileSystemName=InfinityDisk']),
       '--log-level=NOTICE',
       '--no-checksum',
       `--config=${this._emptyConf()}`,
     ];
-    this.log('Montando com rclone em', `${letter}:`, comCache ? '(com cache no disco)' : '(envio direto, sem cache no disco)');
-    const proc = spawn(this.rclonePath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    this.log('Montando com rclone em', mountTarget, comCache ? '(com cache no disco)' : '(envio direto, sem cache no disco)');
+    const proc = spawn(rcloneBin || this.rclonePath, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = proc;
     let lastErr = '';
     // avisos normais do modo direto (o Windows tenta reservar o tamanho do arquivo antes de copiar)
@@ -148,12 +218,21 @@ class Mounter {
   async unmount() {
     const letter = this.letter;
     if (this.mode === 'netuse' && letter) await this._run('net', ['use', `${letter}:`, '/delete', '/y']);
+    if (IS_LINUX && letter) {
+      const fm = findFusermount();
+      if (fm) {
+        const r = await this._run(fm, ['-u', letter]);
+        if (!r.ok) await this._run(fm, ['-uz', letter]);
+      }
+    }
     if (this.proc) {
       const p = this.proc;
       this.proc = null;
       try { p.kill(); } catch {}
-      // garante que o processo saiu (o WinFsp desmonta junto)
-      await this._run('taskkill', ['/PID', String(p.pid), '/T', '/F']);
+      if (!IS_LINUX) {
+        // garante que o processo saiu (o WinFsp desmonta junto)
+        await this._run('taskkill', ['/PID', String(p.pid), '/T', '/F']);
+      }
     }
     this.mode = null; this.letter = null;
   }

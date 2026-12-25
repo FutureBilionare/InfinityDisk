@@ -15,8 +15,10 @@ const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
 const dataDir = portableDir ? path.join(portableDir, 'InfinityDisk-dados') : path.join(app.getPath('userData'), 'dados');
 fs.mkdirSync(dataDir, { recursive: true });
 const configFile = path.join(dataDir, 'config.json');
-const rclonePath = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone.exe') : path.join(__dirname, 'vendor', 'rclone.exe');
-const iconPath = path.join(__dirname, 'assets', 'icon.ico');
+const isLinux = process.platform === 'linux';
+const rclonePath = isLinux ? 'rclone' : (app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone.exe') : path.join(__dirname, 'vendor', 'rclone.exe'));
+const iconPath = path.join(__dirname, 'assets', isLinux ? 'icon.png' : 'icon.ico');
+if (isLinux && typeof app.setDesktopName === 'function') app.setDesktopName('infinitydisk.desktop');
 const winfspMsi = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'winfsp.msi') : path.join(__dirname, 'vendor', 'winfsp.msi');
 
 // ---------- Config com segredos cifrados (safeStorage / DPAPI do Windows) ----------
@@ -137,10 +139,12 @@ function createWindow() {
 function updateTray(state) {
   if (!tray) return;
   const m = state && state.mounted;
-  tray.setToolTip(m ? `InfinityDisk — unidade ${m.letter}: montada` : 'InfinityDisk');
+  const fmtAlvo = (v) => (isLinux ? v : `${v}:`);
+  const pathAlvo = (v) => (isLinux ? v : `${v}:\\`);
+  tray.setToolTip(m ? `InfinityDisk — ${fmtAlvo(m.letter)} montado` : 'InfinityDisk');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Abrir InfinityDisk', click: () => { win.show(); win.focus(); } },
-    m ? { label: `Abrir unidade ${m.letter}:`, click: () => shell.openPath(`${m.letter}:\\`) } : { label: 'Montar unidade', enabled: state && state.status === 'conectado', click: () => doMount() },
+    m ? { label: `Abrir unidade ${fmtAlvo(m.letter)}`, click: () => shell.openPath(pathAlvo(m.letter)) } : { label: 'Montar unidade', enabled: state && state.status === 'conectado', click: () => doMount() },
     m ? { label: 'Desmontar', click: () => engine.unmount() } : { type: 'separator' },
     { type: 'separator' },
     { label: 'Sair', click: () => quitApp() },
@@ -150,6 +154,7 @@ function updateTray(state) {
 // ---------- WinFsp (vem junto no app): sem ele a unidade fica limitada a arquivos de 50 MB ----------
 let instalandoWinfsp = null;
 function instalarWinfsp() {
+  if (isLinux) return Promise.resolve(true);
   if (winfspInstalled()) return Promise.resolve(true);
   if (!fs.existsSync(winfspMsi)) return Promise.resolve(false);
   if (instalandoWinfsp) return instalandoWinfsp;
@@ -254,7 +259,7 @@ ipcMain.handle('instalarWinfsp', wrap(async () => {
   if (engine.mounter.letter && engine.mounter.mode !== 'rclone') { const L = engine.mounter.letter; await engine.unmount(); await doMount(L); }
   return true;
 }));
-ipcMain.handle('abrirUnidade', wrap(() => { if (engine.mounter.letter) shell.openPath(`${engine.mounter.letter}:\\`); }));
+ipcMain.handle('abrirUnidade', wrap(() => { if (engine.mounter.letter) shell.openPath(isLinux ? engine.mounter.letter : `${engine.mounter.letter}:\\`); }));
 ipcMain.handle('letras', wrap(() => engine.refreshLetters()));
 ipcMain.handle('backup', wrap(() => engine.backupNow()));
 ipcMain.handle('conversas', wrap(() => engine.listarConversas()));
@@ -296,7 +301,7 @@ ipcMain.handle('escolherPastaCache', wrap(async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Pasta do cache do InfinityDisk', properties: ['openDirectory', 'createDirectory'], defaultPath: engine._pastaCache() });
   if (r.canceled || !r.filePaths[0]) return null;
   const p = r.filePaths[0];
-  if (engine.mounter.letter && p.toUpperCase().startsWith(engine.mounter.letter + ':')) throw new Error('O cache não pode ficar dentro da própria unidade do InfinityDisk.');
+  if (engine.mounter.letter && (isLinux ? p.startsWith(engine.mounter.letter) : p.toUpperCase().startsWith(engine.mounter.letter + ':'))) throw new Error('O cache não pode ficar dentro da própria unidade do InfinityDisk.');
   return path.join(p, 'InfinityDisk-cache');
 }));
 ipcMain.handle('cifraLigar', wrap((senha) => engine.ligarCifra(senha)));

@@ -88,6 +88,7 @@ class Miniaturas {
   }
 
   iniciar(atraso = 45000) {
+    if (process.platform !== 'win32') return;
     if (this.ativo) return;
     this.ativo = true;
     clearTimeout(this._t1);
