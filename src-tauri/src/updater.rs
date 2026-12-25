@@ -136,7 +136,11 @@ async fn consultar_github_releases_api() -> Result<InfoAtualizacao, String> {
         .map_err(|e| format!("Resposta invalida do GitHub Releases: {e}"))?;
     let mut info = info_inicial();
     info.modo_assistido = true;
-    let nova = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let nova = rel
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
     if versao_mais_nova(&info.versao_atual, &nova) {
         info.disponivel = true;
         info.versao_nova = Some(nova);
@@ -175,7 +179,9 @@ async fn fallback_github_com_log(app: &AppHandle, motivo: &str) -> InfoAtualizac
 /// # Errors
 /// Retorna erro apenas em falhas irrecuperaveis; sem rede ou sem `pubkey` devolve `Ok(InfoAtualizacao)`
 /// com diagnostico claro sem derrubar o app.
-pub async fn verificar_atualizacao(app: &AppHandle) -> Result<(InfoAtualizacao, Option<String>), String> {
+pub async fn verificar_atualizacao(
+    app: &AppHandle,
+) -> Result<(InfoAtualizacao, Option<String>), String> {
     if !pubkey_configurada(app) {
         let aviso = "Updater assinado sem pubkey no build; usando verificacao assistida via GitHub Releases.";
         let info = fallback_github_com_log(app, aviso).await;
@@ -184,7 +190,8 @@ pub async fn verificar_atualizacao(app: &AppHandle) -> Result<(InfoAtualizacao, 
     let updater = match app.updater() {
         Ok(u) => u,
         Err(e) => {
-            let aviso = format!("Updater nativo indisponivel ({e}); usando fallback GitHub Releases.");
+            let aviso =
+                format!("Updater nativo indisponivel ({e}); usando fallback GitHub Releases.");
             let info = fallback_github_com_log(app, &aviso).await;
             return Ok((info, Some(aviso)));
         }

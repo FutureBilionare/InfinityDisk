@@ -438,7 +438,14 @@ where
     F: FnMut(ProgressoSync),
 {
     let mut conhecidas = coletar_conhecidas(index);
-    aplicar_mensagens_conversa(index, conv, msgs, &mut conhecidas, cancelado, &mut on_progresso)
+    aplicar_mensagens_conversa(
+        index,
+        conv,
+        msgs,
+        &mut conhecidas,
+        cancelado,
+        &mut on_progresso,
+    )
 }
 
 /// Importa arquivos novos das conversas marcadas usando cursor incremental (`last_id`)

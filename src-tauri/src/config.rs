@@ -306,8 +306,7 @@ fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
         return Ok(());
     }
     fs::create_dir_all(&dir).map_err(|e| format!("Falha ao criar pasta autostart: {e}"))?;
-    let exe =
-        std::env::current_exe().map_err(|e| format!("Falha ao localizar executavel: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("Falha ao localizar executavel: {e}"))?;
     let conteudo = format!(
         "[Desktop Entry]\nType=Application\nName=InfinityDisk\nComment=Telegram como HD ilimitado\nExec=\"{}\" --oculto\nIcon=app.infinitydisk\nStartupWMClass=app.infinitydisk\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         exe.display()

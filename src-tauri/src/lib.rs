@@ -19,9 +19,14 @@ use engine::{
 use pastas::ArquivoPasta;
 use serde::Deserialize;
 use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use tauri::WindowEvent;
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -355,6 +360,78 @@ fn garantir_icone_desktop_linux() {
 #[cfg(not(target_os = "linux"))]
 fn garantir_icone_desktop_linux() {}
 
+/// Porta local que garante uma unica instancia do app.
+const PORTA_INSTANCIA: u16 = 47_653;
+const SAUDACAO: &[u8] = b"InfinityDisk\n";
+
+/// `Err(())` quando outra instancia ja esta aberta (ela recebe o pedido de mostrar a janela).
+fn reservar_instancia() -> Result<Option<TcpListener>, ()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], PORTA_INSTANCIA));
+    if let Ok(l) = TcpListener::bind(addr) {
+        return Ok(Some(l));
+    }
+    let prazo = Duration::from_secs(2);
+    let Ok(mut outra) = TcpStream::connect_timeout(&addr, prazo) else {
+        return Ok(None);
+    };
+    let mut resposta = [0u8; 13];
+    let eh_nossa = outra.set_read_timeout(Some(prazo)).is_ok()
+        && outra.read_exact(&mut resposta).is_ok()
+        && resposta == SAUDACAO;
+    if eh_nossa {
+        Err(())
+    } else {
+        Ok(None)
+    }
+}
+
+fn mostrar_janela(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn ouvir_outras_instancias(ouvinte: TcpListener, app: AppHandle) {
+    std::thread::spawn(move || {
+        for mut conexao in ouvinte.incoming().flatten() {
+            if conexao.write_all(SAUDACAO).is_ok() {
+                mostrar_janela(&app);
+            }
+        }
+    });
+}
+
+/// Icone na bandeja; so com ele o botao X esconde a janela em vez de encerrar.
+fn criar_bandeja(app: &AppHandle) -> tauri::Result<()> {
+    let abrir = MenuItem::with_id(app, "abrir", "Abrir InfinityDisk", true, None::<&str>)?;
+    let fechar = MenuItem::with_id(app, "sair", "Sair", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&abrir, &fechar])?;
+    let mut bandeja = TrayIconBuilder::with_id("principal")
+        .tooltip("InfinityDisk")
+        .menu(&menu)
+        .on_menu_event(|app, evento| match evento.id().as_ref() {
+            "abrir" => mostrar_janela(app),
+            "sair" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|icone, evento| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                ..
+            } = evento
+            {
+                mostrar_janela(icone.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        bandeja = bandeja.icon(icon.clone());
+    }
+    bandeja.build(app)?;
+    Ok(())
+}
+
 fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         eng.associar_app(app.clone()).await;
@@ -389,6 +466,9 @@ fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
 /// # Panics
 /// Encerra o processo se o runtime Tauri nao conseguir inicializar.
 pub fn run() {
+    let Ok(ouvinte) = reservar_instancia() else {
+        return;
+    };
     let engine = Engine::novo(CaminhosApp::padrao());
     let eng_setup = Arc::clone(&engine);
     let app = tauri::Builder::default()
@@ -404,8 +484,19 @@ pub fn run() {
             ) {
                 let _ = win.set_icon(icon);
             }
+            if let Some(l) = ouvinte {
+                ouvir_outras_instancias(l, app.handle().clone());
+            }
+            let _ = criar_bandeja(app.handle());
             iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|win, evento| {
+            if let WindowEvent::CloseRequested { api, .. } = evento {
+                if win.app_handle().tray_by_id("principal").is_some() && win.hide().is_ok() {
+                    api.prevent_close();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             estado,

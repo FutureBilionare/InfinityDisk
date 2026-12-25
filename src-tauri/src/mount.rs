@@ -452,11 +452,7 @@ pub fn ler_detalhe_log_msi(log_path: &Path) -> String {
     hits[ini..].join(" | ")
 }
 
-fn montar_script_elevado_winfsp(
-    msi_path: &Path,
-    log_path: &Path,
-    system_root: &Path,
-) -> String {
+fn montar_script_elevado_winfsp(msi_path: &Path, log_path: &Path, system_root: &Path) -> String {
     let criar_dirs: Vec<String> = windows_installer_dirs(system_root)
         .into_iter()
         .map(|d| {
@@ -511,11 +507,7 @@ async fn executar_msi_winfsp(
         &script,
     ]);
     ocultar_janela_win(&mut cmd);
-    cmd.status()
-        .await
-        .ok()
-        .and_then(|s| s.code())
-        .unwrap_or(-1)
+    cmd.status().await.ok().and_then(|s| s.code()).unwrap_or(-1)
 }
 
 async fn executar_winget_winfsp() -> i32 {
@@ -547,9 +539,11 @@ pub async fn instalar_winfsp(
     winfsp_msi: Option<&Path>,
 ) -> Result<bool, String> {
     if cfg!(target_os = "linux") {
-        return winfsp_installed(rclone_hint).then_some(true).ok_or_else(|| {
-            "Instale rclone e fuse3 no Linux: sudo apt install rclone fuse3".to_string()
-        });
+        return winfsp_installed(rclone_hint)
+            .then_some(true)
+            .ok_or_else(|| {
+                "Instale rclone e fuse3 no Linux: sudo apt install rclone fuse3".to_string()
+            });
     }
     if winfsp_installed(rclone_hint) {
         return Ok(true);

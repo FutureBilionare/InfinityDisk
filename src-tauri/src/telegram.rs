@@ -37,7 +37,8 @@ pub const INBOX_CHANNEL_TITLE: &str = "InfinityDisk";
 pub const CHANNEL_MARK: &str = "#infinitydisk-v1";
 pub const INBOX_CHANNEL_MARK: &str = "#infinitydisk-inbox";
 pub const INDEX_FILE_NAME: &str = "infinitydisk-indice.json";
-pub const CHUNK_DOWNLOAD: u64 = 1024 * 1024;
+// 1 MiB estoura `Message::MAX_BODY_SIZE` do grammers (panic quando a resposta vem em container).
+pub const CHUNK_DOWNLOAD: u64 = 512 * 1024;
 pub const UP_PARTE: usize = 512 * 1024;
 pub const UP_GRANDE: u64 = 10 * 1024 * 1024;
 const UP_PARALELO: usize = 6;
@@ -648,11 +649,7 @@ struct PoolAtivo {
 }
 
 impl PoolAtivo {
-    fn iniciar(
-        session: &Arc<JsonSession>,
-        api_id: i32,
-        login_token_notify: &Arc<Notify>,
-    ) -> Self {
+    fn iniciar(session: &Arc<JsonSession>, api_id: i32, login_token_notify: &Arc<Notify>) -> Self {
         let params = ConnectionParams {
             device_model: "InfinityDisk".to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -773,13 +770,8 @@ impl TelegramStorage {
                 return g.client.clone();
             }
         }
-        self.recriar_pool().unwrap_or_else(|_| {
-            self.pool
-                .read()
-                .expect("lock de pool")
-                .client
-                .clone()
-        })
+        self.recriar_pool()
+            .unwrap_or_else(|_| self.pool.read().expect("lock de pool").client.clone())
     }
 
     /// Recria o `SenderPool` + `Client` sobre a mesma `JsonSession` com lock curto e atomico.
@@ -803,7 +795,11 @@ impl TelegramStorage {
         Ok(g.client.clone())
     }
 
-    async fn invocar_resiliente<R>(&self, req: &R, timeout_seg: u64) -> Result<R::Return, InvocationError>
+    async fn invocar_resiliente<R>(
+        &self,
+        req: &R,
+        timeout_seg: u64,
+    ) -> Result<R::Return, InvocationError>
     where
         R: tl::RemoteCall,
     {
@@ -836,8 +832,11 @@ impl TelegramStorage {
     {
         for tentativa in 0..2 {
             let cli = self.client_ativo();
-            let res = match timeout(Duration::from_secs(timeout_seg), cli.invoke_in_dc(dc_id, req))
-                .await
+            let res = match timeout(
+                Duration::from_secs(timeout_seg),
+                cli.invoke_in_dc(dc_id, req),
+            )
+            .await
             {
                 Ok(r) => r,
                 Err(_) => return Err(InvocationError::Dropped("timeout")),
@@ -1093,7 +1092,10 @@ impl TelegramStorage {
             };
             let resp = match self.invocar_resiliente(&req, 25).await {
                 Ok(r) => r,
-                Err(_) if cancelado.load(Ordering::Acquire) || self.encerrado.load(Ordering::Acquire) => {
+                Err(_)
+                    if cancelado.load(Ordering::Acquire)
+                        || self.encerrado.load(Ordering::Acquire) =>
+                {
                     return Ok(ResultadoQr::Cancelado);
                 }
                 Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
@@ -1755,9 +1757,9 @@ impl TelegramStorage {
             return Ok(vec![(o, b)]);
         }
         let mut resultados = Vec::with_capacity(offsets.len());
-        let futs = offsets
-            .iter()
-            .map(|&o| async move { Ok::<_, String>((o, self.ler_bloco_com_cache(part, o).await?)) });
+        let futs = offsets.iter().map(|&o| async move {
+            Ok::<_, String>((o, self.ler_bloco_com_cache(part, o).await?))
+        });
         for item in futures_util::future::try_join_all(futs).await? {
             resultados.push(item);
         }
@@ -1796,7 +1798,7 @@ impl TelegramStorage {
     async fn baixar_bloco_tg(&self, part: &Parte, offset: u64) -> Result<Vec<u8>, String> {
         let mut dc_override: Option<i32> = None;
         let mut forcar_refresh = false;
-        let limit = i32::try_from(CHUNK_DOWNLOAD).unwrap_or(1024 * 1024);
+        let limit = i32::try_from(CHUNK_DOWNLOAD).unwrap_or(512 * 1024);
         let offset_i64 =
             i64::try_from(offset).map_err(|_| "Offset de download excede i64.".to_string())?;
         for tentativa in 0..MAX_TENTATIVAS_REDE {
@@ -1847,7 +1849,10 @@ impl TelegramStorage {
             return Ok(());
         }
         let tl::enums::auth::ExportedAuthorization::Authorization(exp) = self
-            .invocar_resiliente(&tl::functions::auth::ExportAuthorization { dc_id: target_dc }, 25)
+            .invocar_resiliente(
+                &tl::functions::auth::ExportAuthorization { dc_id: target_dc },
+                25,
+            )
             .await
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
         let _ = self
@@ -2527,20 +2532,20 @@ fn extrair_localizacao_msg(
             let Some(tl::enums::Document::Document(doc)) = &m.document else {
                 return Err("Documento vazio na mensagem.".to_string());
             };
-            let thumb_location = doc
-                .thumbs
-                .as_deref()
-                .and_then(escolher_thumb_compacta)
-                .map(|thumb_size| {
-                    tl::enums::InputFileLocation::InputDocumentFileLocation(
-                        tl::types::InputDocumentFileLocation {
-                            id: doc.id,
-                            access_hash: doc.access_hash,
-                            file_reference: doc.file_reference.clone(),
-                            thumb_size,
-                        },
-                    )
-                });
+            let thumb_location =
+                doc.thumbs
+                    .as_deref()
+                    .and_then(escolher_thumb_compacta)
+                    .map(|thumb_size| {
+                        tl::enums::InputFileLocation::InputDocumentFileLocation(
+                            tl::types::InputDocumentFileLocation {
+                                id: doc.id,
+                                access_hash: doc.access_hash,
+                                file_reference: doc.file_reference.clone(),
+                                thumb_size,
+                            },
+                        )
+                    });
             Ok(LocalizacaoCache {
                 dc_id: doc.dc_id,
                 location: tl::enums::InputFileLocation::InputDocumentFileLocation(

@@ -984,7 +984,10 @@ impl Engine {
         letter_opt: Option<String>,
     ) -> Result<Option<(OpcoesMontagem, Option<PathBuf>, PathBuf)>, String> {
         let escolhido_win = if !cfg!(target_os = "linux")
-            && letter_opt.as_deref().map(str::trim).is_none_or(str::is_empty)
+            && letter_opt
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
         {
             let pref = self
                 .rt
@@ -1058,7 +1061,9 @@ impl Engine {
         let cache_clean = cache_dir.clone();
         let em_uso = mode == ModoMontagem::Rclone && com_cache;
         let resumo = tokio::task::spawn_blocking(move || {
-            let manter = em_uso.then(|| pasta_vfs_mais_recente(&cache_clean)).flatten();
+            let manter = em_uso
+                .then(|| pasta_vfs_mais_recente(&cache_clean))
+                .flatten();
             limpar_cache_antigo(&cache_clean, manter.as_deref())
         })
         .await
@@ -1962,7 +1967,9 @@ fn calcular_proxima_sync_horario(horario: &str, base_ultimo: u64, agora: u64) ->
     let alvo_dt = hoje
         .and_hms_opt(h, m, 0)
         .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
-        .map_or(agora, |dt| u64::try_from(dt.timestamp_millis()).unwrap_or(agora));
+        .map_or(agora, |dt| {
+            u64::try_from(dt.timestamp_millis()).unwrap_or(agora)
+        });
     if base_ultimo >= alvo_dt || agora.saturating_sub(alvo_dt) > 6 * 3600 * 1000 {
         alvo_dt.saturating_add(24 * 3600 * 1000)
     } else {
