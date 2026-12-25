@@ -1,4 +1,4 @@
-//! Encaminhamento nativo. Só os IDs e os metadados de agrupamento ficam em memória.
+//! Publicação direta em ordem. Mantém apenas uma página de mensagens em memória.
 use super::{input_peer_from_ref, traduzir_erro_tg, ChatRef, TelegramStorage};
 use grammers_mtsender::InvocationError;
 use grammers_tl_types as tl;
@@ -81,12 +81,190 @@ fn conferir_ordem(anterior: i32, ids: &[i32]) -> Result<i32, String> {
     })
 }
 
+fn espera_telegram(prazo: Option<u32>) -> (u64, u64) {
+    let segundos = u64::from(prazo.unwrap_or(60).max(1));
+    (segundos, segundos + 5)
+}
+
 fn tamanho(fila: &[Item]) -> usize {
     match fila[0].album {
         None => 1,
         Some(id) => fila.iter().take_while(|m| m.album == Some(id)).count(),
     }
 }
+
+type Conteudo = tl::types::InputSingleMedia;
+
+fn preparar(msg: &grammers_client::message::Message, random_id: i64) -> Result<Conteudo, String> {
+    use tl::enums::{InputMedia as I, MessageMedia as M};
+    let tl::enums::Message::Message(raw) = &msg.raw else {
+        return Err("Mensagem de serviço.".into());
+    };
+    if raw.noforwards {
+        return Err("Conteúdo protegido pelo Telegram.".into());
+    }
+    let mut media = match &raw.media {
+        None | Some(M::Empty | M::WebPage(_)) if !raw.message.is_empty() => I::Empty,
+        Some(M::Photo(p)) if p.ttl_seconds.is_some() => return Err("Foto temporária.".into()),
+        Some(M::Document(d)) if d.ttl_seconds.is_some() => return Err("Arquivo temporário.".into()),
+        Some(
+            M::Photo(_) | M::Document(_) | M::Contact(_) | M::Geo(_) | M::Venue(_) | M::Poll(_),
+        ) => msg
+            .media()
+            .and_then(|m| m.to_raw_input_media())
+            .ok_or("Mídia indisponível.")?,
+        _ => return Err("Tipo de mensagem sem suporte para publicação direta.".into()),
+    };
+    match (&raw.media, &mut media) {
+        (Some(M::Photo(m)), I::Photo(p)) => p.spoiler = m.spoiler,
+        (Some(M::Document(m)), I::Document(d)) => d.spoiler = m.spoiler,
+        _ => (),
+    }
+    Ok(Conteudo {
+        random_id,
+        media,
+        message: raw.message.clone(),
+        entities: raw.entities.clone(),
+    })
+}
+
+fn resposta_topico(topico: Option<i32>) -> Option<tl::enums::InputReplyTo> {
+    topico.map(|id| {
+        tl::types::InputReplyToMessage {
+            reply_to_msg_id: id,
+            top_msg_id: Some(id),
+            reply_to_peer_id: None,
+            quote_text: None,
+            quote_entities: None,
+            quote_offset: None,
+            monoforum_peer_id: None,
+            todo_item_id: None,
+            poll_option: None,
+            quote_rich: None,
+        }
+        .into()
+    })
+}
+
+async fn publicar(
+    tg: &TelegramStorage,
+    peer: tl::enums::InputPeer,
+    topico: Option<i32>,
+    mut partes: Vec<Conteudo>,
+    invert_media: bool,
+    preview: bool,
+) -> Result<tl::enums::Updates, InvocationError> {
+    use tl::functions::messages::{SendMedia, SendMessage, SendMultiMedia};
+    let reply_to = resposta_topico(topico);
+    if partes.len() > 1 {
+        let req = SendMultiMedia {
+            peer,
+            reply_to,
+            multi_media: partes.into_iter().map(Into::into).collect(),
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media,
+            allow_paid_floodskip: false,
+            schedule_date: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+        };
+        return tg.invocar_resiliente(&req, 60).await;
+    }
+    let Some(Conteudo {
+        media,
+        random_id,
+        message,
+        entities,
+    }) = partes.pop()
+    else {
+        return Err(InvocationError::Dropped("Lote vazio"));
+    };
+    if matches!(media, tl::enums::InputMedia::Empty) {
+        let req = SendMessage {
+            peer,
+            reply_to,
+            message,
+            entities,
+            random_id,
+            no_webpage: !preview,
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media,
+            allow_paid_floodskip: false,
+            reply_markup: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+            rich_message: None,
+        };
+        tg.invocar_resiliente(&req, 60).await
+    } else {
+        let req = SendMedia {
+            peer,
+            reply_to,
+            media,
+            message,
+            entities,
+            random_id,
+            silent: true,
+            background: false,
+            clear_draft: false,
+            noforwards: false,
+            update_stickersets_order: false,
+            invert_media,
+            allow_paid_floodskip: false,
+            reply_markup: None,
+            schedule_date: None,
+            schedule_repeat_period: None,
+            send_as: None,
+            quick_reply_shortcut: None,
+            effect: None,
+            allow_paid_stars: None,
+            suggested_post: None,
+        };
+        tg.invocar_resiliente(&req, 60).await
+    }
+}
+
+fn confirmar(resposta: tl::enums::Updates, chaves: &[i64]) -> Result<Vec<i32>, String> {
+    let updates = match resposta {
+        tl::enums::Updates::UpdateShortSentMessage(m) if chaves.len() == 1 => {
+            return Ok(vec![m.id])
+        }
+        tl::enums::Updates::Updates(u) => u.updates,
+        tl::enums::Updates::Combined(u) => u.updates,
+        _ => Vec::new(),
+    };
+    chaves
+        .iter()
+        .map(|r| {
+            updates
+                .iter()
+                .find_map(|u| match u {
+                    tl::enums::Update::MessageId(m) if m.random_id == *r => Some(m.id),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    "Envio sem confirmação. Confira o destino antes de repetir.".to_string()
+                })
+        })
+        .collect()
+}
+
+type Cache = std::collections::HashMap<i32, grammers_client::message::Message>;
 
 struct Execucao<'a> {
     tg: &'a TelegramStorage,
@@ -133,43 +311,92 @@ impl Execucao<'_> {
 
     async fn enviar(
         &self,
-        req: &tl::functions::messages::ForwardMessages,
+        p: &Pedido,
+        origem: &ChatRef,
+        destino: &ChatRef,
+        fila: &[Item],
+        cache: &mut Cache,
     ) -> Result<Vec<i32>, String> {
+        let lote = &fila[..tamanho(fila)];
+        let ids: Vec<_> = lote.iter().map(|m| m.id).collect();
+        let chaves: Vec<i64> = lote.iter().map(|_| rand::random()).collect();
+        let mut renovou = false;
         loop {
             self.controle.esperar(0).await?;
-            let resposta = match self.tg.invocar_resiliente(req, 60).await {
+            if ids.iter().any(|id| !cache.contains_key(id)) {
+                let pagina: Vec<_> = fila.iter().take(50).map(|m| m.id).collect();
+                let peer = self.tg.peer_ref_de(Some(origem))?;
+                let mensagens = match self
+                    .tg
+                    .client_ativo()
+                    .get_messages_by_id(peer, &pagina)
+                    .await
+                {
+                    Err(InvocationError::Rpc(rpc)) if rpc.code == 420 => {
+                        self.aguardar(&ids, rpc.value).await?;
+                        continue;
+                    }
+                    Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
+                    Ok(v) => v,
+                };
+                cache.clear();
+                cache.extend(mensagens.into_iter().flatten().map(|m| (m.id(), m)));
+            }
+            let mut partes = Vec::new();
+            let mut invert = false;
+            let mut preview = false;
+            for (item, &chave) in lote.iter().zip(&chaves) {
+                let msg = cache
+                    .get(&item.id)
+                    .ok_or_else(|| format!("Mensagem {} desapareceu da origem.", item.id))?;
+                if msg.grouped_id() != item.album {
+                    return Err(format!("O álbum da mensagem {} mudou.", item.id));
+                }
+                if let tl::enums::Message::Message(raw) = &msg.raw {
+                    invert |= raw.invert_media;
+                    preview |= matches!(raw.media, Some(tl::enums::MessageMedia::WebPage(_)));
+                }
+                partes
+                    .push(preparar(msg, chave).map_err(|e| format!("Mensagem {} · {e}", item.id))?);
+            }
+            self.controle.esperar(0).await?;
+            match publicar(
+                self.tg,
+                input_peer_from_ref(destino)?,
+                p.topico,
+                partes,
+                invert,
+                preview,
+            )
+            .await
+            {
                 Err(InvocationError::Rpc(rpc))
                     if rpc.code == 420 || rpc.name.starts_with("SLOWMODE_WAIT") =>
                 {
-                    let segundos = u64::from(rpc.value.unwrap_or(60).max(1));
-                    self.log(format!("Telegram pediu uma pausa de {segundos} s"), 0, 0);
-                    self.controle.esperar(segundos * 1000).await?;
-                    continue;
+                    self.aguardar(&ids, rpc.value).await?;
+                    cache.clear();
                 }
-                Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
-                Ok(v) => v,
-            };
-            let updates = match resposta {
-                tl::enums::Updates::Updates(u) => u.updates,
-                tl::enums::Updates::Combined(u) => u.updates,
-                _ => Vec::new(),
-            };
-            return req
-                .random_id
-                .iter()
-                .map(|r| {
-                    updates
-                        .iter()
-                        .find_map(|u| match u {
-                            tl::enums::Update::MessageId(m) if m.random_id == *r => Some(m.id),
-                            _ => None,
-                        })
-                        .ok_or_else(|| {
-                            "Envio sem confirmação. Confira o destino antes de repetir.".to_string()
-                        })
-                })
-                .collect();
+                Err(InvocationError::Rpc(rpc))
+                    if !renovou && rpc.name.starts_with("FILE_REFERENCE") =>
+                {
+                    renovou = true;
+                    cache.clear();
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Origem {ids:?} · {}",
+                        traduzir_erro_tg(&e.to_string())
+                    ))
+                }
+                Ok(resposta) => return confirmar(resposta, &chaves),
+            }
         }
+    }
+
+    async fn aguardar(&self, ids: &[i32], valor: Option<u32>) -> Result<(), String> {
+        let (prazo, espera) = espera_telegram(valor);
+        self.log(format!("FloodWait na origem {ids:?} · Telegram pediu {prazo} s. Aguardando {espera} s antes de tentar novamente."),0,0);
+        self.controle.esperar(espera * 1000).await
     }
 
     async fn copiar(
@@ -179,37 +406,16 @@ impl Execucao<'_> {
         destino: &ChatRef,
         fila: &[Item],
     ) -> Result<(), String> {
+        let mut cache = Cache::new();
         let mut feitos = 0;
         let mut ultimo = 0;
         let total = fila.len();
-        self.log(format!("{total} mensagens para encaminhar"), 0, total);
+        self.log(format!("{total} mensagens para publicar"), 0, total);
         while feitos < total {
             let lote = &fila[feitos..feitos + tamanho(&fila[feitos..])];
-            let req = tl::functions::messages::ForwardMessages {
-                silent: true,
-                background: false,
-                with_my_score: false,
-                drop_author: false,
-                drop_media_captions: false,
-                noforwards: false,
-                allow_paid_floodskip: false,
-                from_ephemeral: false,
-                from_peer: input_peer_from_ref(origem)?,
-                to_peer: input_peer_from_ref(destino)?,
-                id: lote.iter().map(|m| m.id).collect(),
-                random_id: lote.iter().map(|_| rand::random()).collect(),
-                top_msg_id: p.topico,
-                reply_to: None,
-                schedule_date: None,
-                schedule_repeat_period: None,
-                send_as: None,
-                quick_reply_shortcut: None,
-                effect: None,
-                video_timestamp: None,
-                allow_paid_stars: None,
-                suggested_post: None,
-            };
-            let ids = self.enviar(&req).await?;
+            let ids = self
+                .enviar(p, origem, destino, &fila[feitos..], &mut cache)
+                .await?;
             ultimo = conferir_ordem(ultimo, &ids)?;
             let antes = feitos;
             for (msg, id) in lote.iter().zip(ids) {
@@ -304,6 +510,48 @@ pub(crate) async fn executar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmar_envio_direto_e_album() {
+        let curto = tl::enums::Updates::UpdateShortSentMessage(tl::types::UpdateShortSentMessage {
+            out: true,
+            id: 17,
+            pts: 1,
+            pts_count: 1,
+            date: 0,
+            media: None,
+            entities: None,
+            ttl_period: None,
+        });
+        assert_eq!(confirmar(curto, &[44]), Ok(vec![17]));
+        let album = tl::enums::Updates::Updates(tl::types::Updates {
+            updates: vec![
+                tl::types::UpdateMessageId {
+                    id: 19,
+                    random_id: 46,
+                }
+                .into(),
+                tl::types::UpdateMessageId {
+                    id: 18,
+                    random_id: 45,
+                }
+                .into(),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        });
+        assert_eq!(confirmar(album.clone(), &[45, 46]), Ok(vec![18, 19]));
+        assert!(confirmar(album, &[45, 47]).is_err());
+    }
+
+    #[test]
+    fn flood_wait_respeita_prazo_e_margem() {
+        assert_eq!(espera_telegram(Some(1733)), (1733, 1738));
+        assert_eq!(espera_telegram(None), (60, 65));
+        assert_eq!(espera_telegram(Some(u32::MAX)).1, u64::from(u32::MAX) + 5);
+    }
+
     #[test]
     fn ordem_mista_com_pagina_repetida() {
         // Foto legendada, três textos, ZIP, chamada e dois vídeos.

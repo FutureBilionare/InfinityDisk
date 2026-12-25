@@ -46,8 +46,6 @@ struct GithubRelease {
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
-    html_url: Option<String>,
-    #[serde(default)]
     assets: Vec<GithubAsset>,
 }
 
@@ -98,21 +96,16 @@ pub fn versao_mais_nova(atual: &str, candidata: &str) -> bool {
     }
 }
 
-fn escolher_url_download(rel: &GithubRelease) -> String {
-    let eh_linux = cfg!(target_os = "linux");
-    let preferido = rel.assets.iter().find(|a| {
-        let n = a.name.to_ascii_lowercase();
-        if eh_linux {
-            n.ends_with(".appimage") || n.ends_with(".deb") || n.ends_with("-linux.tar.gz")
-        } else {
-            (n.contains("setup") || n.contains("instalador") || n.ends_with(".msi"))
-                && (n.ends_with(".exe") || n.ends_with(".msi"))
-        }
-    });
-    preferido
+fn escolher_url_download(rel: &GithubRelease, windows: bool) -> Option<String> {
+    let sufixo = if windows {
+        "_x64-setup.exe"
+    } else {
+        "_amd64.AppImage"
+    };
+    rel.assets
+        .iter()
+        .find(|a| a.name.ends_with(sufixo) && !a.browser_download_url.is_empty())
         .map(|a| a.browser_download_url.clone())
-        .or_else(|| rel.html_url.clone())
-        .unwrap_or_else(|| URL_GITHUB_RELEASES.to_string())
 }
 
 async fn consultar_github_releases_api() -> Result<InfoAtualizacao, String> {
@@ -142,6 +135,9 @@ async fn consultar_github_releases_api() -> Result<InfoAtualizacao, String> {
         .trim_start_matches(['v', 'V'])
         .to_string();
     if versao_mais_nova(&info.versao_atual, &nova) {
+        let Some(url) = escolher_url_download(&rel, cfg!(windows)) else {
+            return Ok(info);
+        };
         info.disponivel = true;
         info.versao_nova = Some(nova);
         info.notas = rel
@@ -149,7 +145,7 @@ async fn consultar_github_releases_api() -> Result<InfoAtualizacao, String> {
             .as_deref()
             .map(|b| b.trim().chars().take(600).collect())
             .filter(|s: &String| !s.is_empty());
-        info.url_release = Some(escolher_url_download(&rel));
+        info.url_release = Some(url);
     }
     Ok(info)
 }
@@ -328,7 +324,6 @@ mod tests {
         let rel = GithubRelease {
             tag_name: "v0.11.0".to_string(),
             body: Some("Novidades".to_string()),
-            html_url: Some(URL_GITHUB_RELEASES.to_string()),
             assets: vec![
                 GithubAsset {
                     name: "InfinityDisk_0.11.0_x64-setup.exe".to_string(),
@@ -340,11 +335,17 @@ mod tests {
                 },
             ],
         };
-        let escolhido = escolher_url_download(&rel);
-        if cfg!(target_os = "linux") {
-            assert_eq!(escolhido, "https://example.com/linux.AppImage");
-        } else {
-            assert_eq!(escolhido, "https://example.com/win.exe");
-        }
+        assert_eq!(
+            escolher_url_download(&rel, false).as_deref(),
+            Some("https://example.com/linux.AppImage")
+        );
+        assert_eq!(
+            escolher_url_download(&rel, true).as_deref(),
+            Some("https://example.com/win.exe")
+        );
+        let mut parcial = rel;
+        parcial.assets.remove(0);
+        assert!(escolher_url_download(&parcial, true).is_none());
+        assert!(escolher_url_download(&parcial, false).is_some());
     }
 }

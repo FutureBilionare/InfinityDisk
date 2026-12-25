@@ -130,28 +130,10 @@ jobs:
             python3 -c "import json; p='src-tauri/tauri.conf.json'; d=json.load(open(p,encoding='utf-8')); d['bundle']['createUpdaterArtifacts']=False; json.dump(d,open(p,'w',encoding='utf-8'),indent=2)"
           fi
 
-      - name: Build & Publish Tauri v2 Release (with latest.json)
-        if: github.ref == 'refs/heads/main' || inputs.publish_release == true
+      - name: Build Tauri installers
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INFINITYDISK_API_ID: ${{ secrets.INFINITYDISK_API_ID }}
-          INFINITYDISK_API_HASH: ${{ secrets.INFINITYDISK_API_HASH }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          projectPath: src-tauri
-          tagName: v__VERSION__
-          releaseName: 'InfinityDisk v__VERSION__'
-          releaseBody: 'Consulte os instaladores anexos para Windows e Linux. Atualizacoes automaticas habilitadas via `latest.json`.'
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
-
-      - name: Build Tauri v2 Artifacts (dry-run without publishing Release)
-        if: github.ref != 'refs/heads/main' && inputs.publish_release != true
-        uses: tauri-apps/tauri-action@v0
-        env:
           INFINITYDISK_API_ID: ${{ secrets.INFINITYDISK_API_ID }}
           INFINITYDISK_API_HASH: ${{ secrets.INFINITYDISK_API_HASH }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -169,4 +151,26 @@ jobs:
             src-tauri/target/release/bundle/appimage/*.AppImage
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/**/*.sig
-          if-no-files-found: warn
+          if-no-files-found: error
+
+
+  publish:
+    if: github.ref == 'refs/heads/main' || inputs.publish_release == true
+    needs: build-tauri
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: InfinityDisk-Rust-*
+          merge-multiple: true
+          path: bundles
+      - name: Publish only when both platforms and signatures are ready
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          python3 .github/manifest.py "$version" "$GITHUB_REPOSITORY"
+          gh release create "v$version" dist/* --target "$GITHUB_SHA" --draft \
+            --title "InfinityDisk v$version" --notes "Instaladores para Windows e Linux com atualização automática."
+          gh release edit "v$version" --draft=false --latest

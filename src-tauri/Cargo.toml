@@ -1,6 +1,6 @@
 [package]
 name = "infinitydisk"
-version = "0.12.0"
+version = "0.12.1"
 description = "InfinityDisk - Telegram como HD ilimitado (backend Rust + Tauri v2)"
 edition = "2021"
 
