@@ -100,4 +100,4 @@ jobs:
           files: |
             release/InfinityDisk-Instalador.exe
             release/InfinityDisk-Portatil.exe
-            release/InfinityDisk-0.10.0-linux.tar.gz
+            release/InfinityDisk-*-linux.tar.gz
