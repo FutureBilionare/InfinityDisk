@@ -306,6 +306,7 @@ async fn instalar_atualizacao(app: AppHandle) -> Result<InfoAtualizacao, String>
 fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         eng.associar_app(app.clone()).await;
+        eng.emitir_estado().await;
         let _ = eng.refresh_letters().await;
         let eng_upd = Arc::clone(&eng);
         let app_upd = app.clone();
@@ -339,6 +340,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState { engine })
         .setup(move |app| {
+            if let (Some(win), Some(icon)) = (app.get_webview_window("main"), app.default_window_icon().cloned()) {
+                let _ = win.set_icon(icon);
+            }
             iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
             Ok(())
         })
