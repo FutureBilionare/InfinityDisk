@@ -128,11 +128,10 @@ function createWindow() {
     if (quitting) return;
     e.preventDefault();
     win.hide();
-    if (!config.trayHintShown && tray) {
+    if (!config.trayHintShown && tray && !isLinux && typeof tray.displayBalloon === 'function') {
       tray.displayBalloon({ title: 'InfinityDisk', content: 'Continua rodando aqui na bandeja. A unidade segue montada.', iconType: 'info' });
       config.trayHintShown = true; saveConfig(config);
     }
-    if (!config.ytOpened) { config.ytOpened = true; saveConfig(config); shell.openExternal(YT_URL); }
   });
 }
 
