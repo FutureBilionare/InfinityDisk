@@ -1,5 +1,6 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog } = require('electron');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -153,15 +154,40 @@ function updateTray(state) {
 // ---------- WinFsp (vem junto no app): sem ele a unidade fica limitada a arquivos de 50 MB ----------
 let instalandoWinfsp = null;
 let ultimoErroWinfsp = null;
-function runElevatedMsi(msiPath) {
+function isWindowsAdmin() {
+  return new Promise((resolve) => {
+    const cmd = '$id = [Security.Principal.WindowsIdentity]::GetCurrent(); $pr = New-Object Security.Principal.WindowsPrincipal($id); if ($pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } exit 1';
+    const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true });
+    p.on('error', () => resolve(false));
+    p.on('exit', (code) => resolve(code === 0));
+  });
+}
+function runMsi(msiPath, logPath, elevated) {
   return new Promise((resolve) => {
     const msiexec = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe');
+    const args = ['/i', msiPath, '/passive', '/norestart', '/l*v', logPath];
+    if (elevated) {
+      // Já está como Administrador (inclui conta Administrator nativa): roda direto sem -Verb RunAs
+      const p = spawn(msiexec, args, { windowsHide: false });
+      p.on('error', () => resolve(-1));
+      p.on('exit', (code) => resolve(code == null ? -1 : code));
+      return;
+    }
     const esc = (v) => String(v).replace(/'/g, "''");
-    const cmd = `try { $p = Start-Process -FilePath '${esc(msiexec)}' -ArgumentList @('/i', '"${esc(msiPath)}"', '/passive', '/norestart') -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { if ($_.Exception.NativeErrorCode) { exit $_.Exception.NativeErrorCode } exit 1223 }`;
+    const cmd = `try { $p = Start-Process -FilePath '${esc(msiexec)}' -ArgumentList @('/i', '"${esc(msiPath)}"', '/passive', '/norestart', '/l*v', '"${esc(logPath)}"') -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { if ($_.Exception.NativeErrorCode) { exit $_.Exception.NativeErrorCode } exit 1223 }`;
     const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true });
     p.on('error', () => resolve(-1));
     p.on('exit', (code) => resolve(code == null ? -1 : code));
   });
+}
+function lerDetalheLogMsi(logPath) {
+  try {
+    const raw = fs.readFileSync(logPath);
+    const txt = raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe ? raw.toString('utf16le') : raw.toString('utf8');
+    const lines = txt.split(/\r?\n/);
+    const hits = lines.filter((l) => /MSI \(s\).*Error |Product:.*-- Installation failed|Return value 3|erro /i.test(l));
+    return hits.slice(-2).map((l) => l.trim().slice(0, 180)).join(' | ');
+  } catch { return ''; }
 }
 function runWingetWinfsp() {
   return new Promise((resolve) => {
@@ -175,27 +201,38 @@ function instalarWinfsp() {
   if (winfspInstalled()) return Promise.resolve(true);
   if (instalandoWinfsp) return instalandoWinfsp;
   ultimoErroWinfsp = null;
-  engine.log('Instalando o WinFsp (componente da unidade). Confirme a permissão do Windows...');
+  engine.log('Instalando o WinFsp (componente da unidade)...');
   instalandoWinfsp = (async () => {
     let code = -1;
+    let detalhe = '';
+    const tmpMsi = path.join(os.tmpdir(), 'infinitydisk-winfsp.msi');
+    const logPath = path.join(os.tmpdir(), 'infinitydisk-winfsp.log');
     if (fs.existsSync(winfspMsi)) {
-      code = await runElevatedMsi(winfspMsi);
-      if (winfspInstalled()) return { ok: true, code };
+      let alvoMsi = winfspMsi;
+      try { fs.copyFileSync(winfspMsi, tmpMsi); alvoMsi = tmpMsi; } catch {}
+      const elevated = await isWindowsAdmin();
+      engine.log(elevated ? 'Executando msiexec direto (já é Administrador).' : 'Solicitando permissão de Administrador (UAC) para o WinFsp...');
+      code = await runMsi(alvoMsi, logPath, elevated);
+      if (winfspInstalled()) return { ok: true, code, detalhe };
+      // Se não estava elevado e deu 1603/1625/1925, não precisa repetir; coleta detalhe real do log
+      detalhe = lerDetalheLogMsi(logPath);
+      if (detalhe) engine.log('Detalhe WinFsp:', detalhe);
     } else {
       engine.log('Instalador WinFsp local não encontrado; tentando via winget...');
     }
-    // Se não cancelou manualmente (1223) e não instalou, tenta fallback pelo winget
     if (code !== 1223 && !winfspInstalled()) {
       const wgCode = await runWingetWinfsp();
-      if (winfspInstalled()) return { ok: true, code: wgCode };
+      if (winfspInstalled()) return { ok: true, code: wgCode, detalhe };
       if (code === -1) code = wgCode;
     }
-    return { ok: winfspInstalled(), code };
-  })().then(({ ok, code }) => {
+    return { ok: winfspInstalled(), code, detalhe };
+  })().then(({ ok, code, detalhe }) => {
     if (!ok) {
-      ultimoErroWinfsp = code === 1223
-        ? 'Permissão negada ou cancelada pelo Windows (1223). Clique em "Instalar WinFsp" e depois em "Sim".'
-        : `O WinFsp não foi instalado (código ${code}). Tente de novo como Administrador ou instale pelo site winfsp.dev.`;
+      if (code === 1223) {
+        ultimoErroWinfsp = 'Permissão negada ou cancelada pelo Windows (1223). Clique em "Instalar WinFsp" e depois em "Sim".';
+      } else {
+        ultimoErroWinfsp = `O WinFsp não foi instalado (código ${code}).${detalhe ? ' ' + detalhe : ''} Instale manualmente pelo site winfsp.dev se persistir.`;
+      }
     }
     engine.log(ok ? 'WinFsp instalado: unidade sem limite de tamanho.' : `${ultimoErroWinfsp} A unidade vai funcionar no modo limitado.`);
     instalandoWinfsp = null;
