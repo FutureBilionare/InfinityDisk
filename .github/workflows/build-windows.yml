@@ -48,7 +48,7 @@ jobs:
 
           # WinFsp (latest MSI release)
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/winfsp/winfsp/releases/latest" -Headers @{ "User-Agent" = "InfinityDisk-CI" }
-          $msi = $rel.assets | Where-Object { $_.name -match '^winfsp-.*\.msi$' } | Select-Object -First 1
+          $msi = $rel.assets | Where-Object { $_.name -match '^winfsp-.*\.msi$' -and $_.name -notmatch 'arm64' } | Select-Object -First 1
           if (-not $msi) { throw "WinFsp MSI not found in latest release" }
           Invoke-WebRequest -Uri $msi.browser_download_url -OutFile "vendor\winfsp.msi"
 

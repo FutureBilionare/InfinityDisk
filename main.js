@@ -153,19 +153,52 @@ function updateTray(state) {
 
 // ---------- WinFsp (vem junto no app): sem ele a unidade fica limitada a arquivos de 50 MB ----------
 let instalandoWinfsp = null;
+let ultimoErroWinfsp = null;
+function runElevatedMsi(msiPath) {
+  return new Promise((resolve) => {
+    const msiexec = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe');
+    const esc = (v) => String(v).replace(/'/g, "''");
+    const cmd = `try { $p = Start-Process -FilePath '${esc(msiexec)}' -ArgumentList @('/i', '"${esc(msiPath)}"', '/passive', '/norestart') -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { if ($_.Exception.NativeErrorCode) { exit $_.Exception.NativeErrorCode } exit 1223 }`;
+    const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true });
+    p.on('error', () => resolve(-1));
+    p.on('exit', (code) => resolve(code == null ? -1 : code));
+  });
+}
+function runWingetWinfsp() {
+  return new Promise((resolve) => {
+    const p = spawn('winget.exe', ['install', '--id', 'WinFsp.WinFsp', '-e', '--accept-package-agreements', '--accept-source-agreements'], { windowsHide: false });
+    p.on('error', () => resolve(-1));
+    p.on('exit', (code) => resolve(code == null ? -1 : code));
+  });
+}
 function instalarWinfsp() {
   if (isLinux) return Promise.resolve(true);
   if (winfspInstalled()) return Promise.resolve(true);
-  if (!fs.existsSync(winfspMsi)) return Promise.resolve(false);
   if (instalandoWinfsp) return instalandoWinfsp;
+  ultimoErroWinfsp = null;
   engine.log('Instalando o WinFsp (componente da unidade). Confirme a permissão do Windows...');
-  instalandoWinfsp = new Promise((resolve) => {
-    const p = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe'), ['/i', winfspMsi, '/passive', '/norestart'], { windowsHide: false });
-    p.on('error', () => resolve(-1));
-    p.on('exit', (code) => resolve(code));
-  }).then((code) => {
-    const ok = winfspInstalled();
-    engine.log(ok ? 'WinFsp instalado: unidade sem limite de tamanho.' : `O WinFsp não foi instalado (código ${code}). A unidade vai funcionar no modo limitado.`);
+  instalandoWinfsp = (async () => {
+    let code = -1;
+    if (fs.existsSync(winfspMsi)) {
+      code = await runElevatedMsi(winfspMsi);
+      if (winfspInstalled()) return { ok: true, code };
+    } else {
+      engine.log('Instalador WinFsp local não encontrado; tentando via winget...');
+    }
+    // Se não cancelou manualmente (1223) e não instalou, tenta fallback pelo winget
+    if (code !== 1223 && !winfspInstalled()) {
+      const wgCode = await runWingetWinfsp();
+      if (winfspInstalled()) return { ok: true, code: wgCode };
+      if (code === -1) code = wgCode;
+    }
+    return { ok: winfspInstalled(), code };
+  })().then(({ ok, code }) => {
+    if (!ok) {
+      ultimoErroWinfsp = code === 1223
+        ? 'Permissão negada ou cancelada pelo Windows (1223). Clique em "Instalar WinFsp" e depois em "Sim".'
+        : `O WinFsp não foi instalado (código ${code}). Tente de novo como Administrador ou instale pelo site winfsp.dev.`;
+    }
+    engine.log(ok ? 'WinFsp instalado: unidade sem limite de tamanho.' : `${ultimoErroWinfsp} A unidade vai funcionar no modo limitado.`);
     instalandoWinfsp = null;
     engine._emit();
     return ok;
@@ -254,7 +287,7 @@ ipcMain.handle('montar', wrap((letter) => doMount(letter)));
 ipcMain.handle('desmontar', wrap(() => engine.unmount()));
 ipcMain.handle('instalarWinfsp', wrap(async () => {
   const ok = await instalarWinfsp();
-  if (!ok) throw new Error('O WinFsp não foi instalado. Tente de novo e clique em "Sim" quando o Windows pedir permissão.');
+  if (!ok) throw new Error(ultimoErroWinfsp || 'O WinFsp não foi instalado. Tente de novo e clique em "Sim" quando o Windows pedir permissão.');
   // estava no modo limitado: remonta no modo completo
   if (engine.mounter.letter && engine.mounter.mode !== 'rclone') { const L = engine.mounter.letter; await engine.unmount(); await doMount(L); }
   return true;

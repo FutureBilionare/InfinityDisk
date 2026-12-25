@@ -1,6 +1,6 @@
 {
   "name": "infinitydisk",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "InfinityDisk - use o Telegram como uma unidade de disco ilimitada no Windows",
   "main": "main.js",
   "author": "InfinityDisk",
