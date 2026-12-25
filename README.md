@@ -5,12 +5,23 @@
 <h1 align="center">InfinityDisk</h1>
 
 <p align="center">
-  Use o Telegram como uma unidade de disco ilimitada no <b>Windows</b> e no <b>Linux (Kubuntu)</b>.
+  O <b>InfinityDisk</b> transforma sua conta do Telegram em uma unidade de disco virtual no <b>Windows</b> e no <b>Linux</b>.
+  Abra, salve e organize arquivos pelo gerenciador de arquivos do computador.
+</p>
+
+<p align="center">
+  Desenvolvido <b>majoritariamente em Rust</b> com Tauri 2.
 </p>
 
 <p align="center">
   <a href="../../releases/latest"><b>⬇ Baixar para Windows (setup.exe) ou Linux (AppImage/.deb)</b></a>
 </p>
+
+## Como funciona
+
+Envie uma foto pelo celular para o canal privado `InfinityDisk`. Depois da sincronização, ela aparece na pasta `InfinityDisk/Fotos` do computador. Você também pode copiar arquivos para a unidade pelo Explorador de Arquivos ou pelo Dolphin. O aplicativo cuida do envio ao Telegram.
+
+O núcleo em **Rust** gerencia a conexão com o Telegram, a montagem da unidade, as transferências, a sincronização e a criptografia. A interface usa HTML, CSS e JavaScript.
 
 ## Interface
 
@@ -25,7 +36,9 @@
 - **Pastas = canais privados:** cada pasta criada na raiz vira um canal privado no Telegram (e canais privados existentes viram pastas).
 - **Sincronização de conversas:** importa arquivos de Mensagens Salvas, grupos e canais para uma pasta com o nome da conversa na raiz sem reenviar nada.
 - **Criptografia opcional (AES-256-CTR):** cifra os arquivos no PC antes de enviar.
-- **Interface compacta sem scroll:** fundo preto puro com cor de destaque personalizável em **Opções**.
+- **Clonador de grupos e canais** com publicação direta em ordem cronológica, suporte a álbuns e pausas configuráveis.
+- **Tema personalizável** em Opções, inclusive no clonador.
+- **Atualizações pelo aplicativo** com verificação automática e manual.
 - **Suporte nativo a Windows (rclone + WinFsp) e Linux/Kubuntu (rclone + FUSE3).**
 
 ## Rodar no Windows
@@ -40,12 +53,12 @@ chmod +x InfinityDisk_*_amd64.AppImage
 ./InfinityDisk_*_amd64.AppImage
 ```
 
-Para compilar a partir do código com sua própria chave de `my.telegram.org`:
+## Executar a versão em Rust a partir do código
+
+Com Rust e as dependências de desenvolvimento do Tauri 2 instaladas, defina as variáveis de ambiente `INFINITYDISK_API_ID` e `INFINITYDISK_API_HASH` com suas credenciais de [my.telegram.org](https://my.telegram.org). Na raiz do repositório, execute
 
 ```bash
-npm ci
-node build/definir-chave.js <api_id> <api_hash>
-./rodar.sh
+cargo run --manifest-path src-tauri/Cargo.toml
 ```
 
 ## Privacidade
