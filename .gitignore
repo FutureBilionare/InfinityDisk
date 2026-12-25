@@ -17,3 +17,5 @@ artigo/
 
 # configurações locais
 .claude/
+src-tauri/target/
+src-tauri/gen/
