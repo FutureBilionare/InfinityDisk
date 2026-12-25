@@ -3,6 +3,9 @@
 pub mod cifra;
 pub mod config;
 pub mod index_store;
+pub mod pastas;
+pub mod sync;
+pub mod telegram;
 
 use config::CaminhosApp;
 use index_store::IndexStore;
