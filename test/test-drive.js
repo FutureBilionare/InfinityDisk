@@ -24,7 +24,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
 
 (async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'teledisco-test-'));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'infinitydisk-test-'));
   const index = new IndexStore(path.join(base, 'indice.json'));
   const storage = new FakeStorage(path.join(base, 'fake-telegram'));
   const token = 'tok' + Date.now();
@@ -56,7 +56,7 @@ const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
   // 2) montagem real
   const letter = (await freeLetters()).reverse()[0];
   const mounter = new Mounter({ rclonePath: path.join(__dirname, '..', 'vendor', 'rclone.exe'), cacheDir: path.join(base, 'cache'), log: (...a) => console.log(...a) });
-  const m = await mounter.mount({ letter, port, token, label: 'TeleDiscoTeste', cacheSizeGB: 1 });
+  const m = await mounter.mount({ letter, port, token, label: 'InfinityDiskTeste', cacheSizeGB: 1 });
   console.log('montado', m);
   try {
     const root = `${letter}:\\`;
@@ -69,7 +69,7 @@ const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
     await fsp.mkdir(path.join(root, 'Nova Pasta', 'Sub'), { recursive: true });
     const big = crypto.randomBytes(12 * 1024 * 1024);
     await fsp.writeFile(path.join(root, 'Nova Pasta', 'Sub', 'grande.dat'), big);
-    await fsp.writeFile(path.join(root, 'nota.txt'), 'olá TeleDisco');
+    await fsp.writeFile(path.join(root, 'nota.txt'), 'olá InfinityDisk');
     await fsp.rename(path.join(root, 'nota.txt'), path.join(root, 'Nova Pasta', 'nota-movida.txt'));
     // espera o write-back do rclone enviar
     for (let i = 0; i < 60; i++) {

@@ -111,7 +111,7 @@ class DriveServer {
     const isDir = node.type === 'dir';
     const mtime = new Date(node.mtime || Date.now()).toUTCString();
     const ctime = new Date(node.ctime || node.mtime || Date.now()).toISOString();
-    const name = node.path === '/' ? 'TeleDisco' : baseOf(node.path);
+    const name = node.path === '/' ? 'InfinityDisk' : baseOf(node.path);
     let props = `<D:displayname>${esc(name)}</D:displayname><D:getlastmodified>${mtime}</D:getlastmodified><D:creationdate>${ctime}</D:creationdate>`;
     if (isDir) {
       props += '<D:resourcetype><D:collection/></D:resourcetype>';
@@ -247,7 +247,7 @@ class DriveServer {
       };
       const fechar = async () => {
         const i = parts.length;
-        const caption = chave ? '🔒 Xerife TeleDisco (arquivo cifrado)' : `📁 ${p}${nPartes > 1 || (nPartes === null && i > 0) ? ` (parte ${i + 1}${nPartes ? '/' + nPartes : ''})` : ''}`;
+        const caption = chave ? '🔒 InfinityDisk (arquivo cifrado)' : `📁 ${p}${nPartes > 1 || (nPartes === null && i > 0) ? ` (parte ${i + 1}${nPartes ? '/' + nPartes : ''})` : ''}`;
         const r = await envio.concluir(caption);
         enviadoAntes += r.size;
         const x = ref ? { msgId: r.msgId, size: r.size, chat: ref, dono: true } : { msgId: r.msgId, size: r.size };
@@ -298,7 +298,7 @@ class DriveServer {
     if (!parts || !parts.length) return;
     if (carencia) { const t = setTimeout(() => this._deleteOrphans(parts).catch(() => {}), carencia); if (t.unref) t.unref(); return; }
     const used = this.index.usedTags();
-    // apaga só mensagens dos canais do TeleDisco (principal e pastas); conversas importadas nunca são apagadas
+    // apaga só mensagens dos canais do InfinityDisk (principal e pastas); conversas importadas nunca são apagadas
     const grupos = new Map();
     for (const x of parts) {
       if (x.chat && !x.dono) continue;

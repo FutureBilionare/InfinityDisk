@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.png" width="128" alt="Logo do Xerife TeleDisco">
+  <img src="assets/icon.png" width="128" alt="Logo do InfinityDisk">
 </p>
 
-<h1 align="center">Xerife TeleDisco</h1>
+<h1 align="center">InfinityDisk</h1>
 
 <p align="center">
   <b>Transforme o Telegram em um HD ilimitado no Windows.</b><br>
@@ -18,20 +18,19 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest/download/Xerife-TeleDisco-Instalador.exe"><b>⬇ Baixar o instalador</b></a> &nbsp;·&nbsp;
-  <a href="../../releases/latest/download/Xerife-TeleDisco-Portatil.exe"><b>⬇ Baixar a versão portátil</b></a> &nbsp;·&nbsp;
-  <a href="https://www.youtube.com/@xerifetech">▶ Canal Xerife Tech</a>
+  <a href="../../releases/latest/download/InfinityDisk-Instalador.exe"><b>⬇ Baixar o instalador</b></a> &nbsp;·&nbsp;
+  <a href="../../releases/latest/download/InfinityDisk-Portatil.exe"><b>⬇ Baixar a versão portátil</b></a>
 </p>
 
 > [!WARNING]
 > ### ⚠️ Versão beta: teste com arquivos que você pode perder
-> O TeleDisco ainda está dando os primeiros passos. Esta é uma das **primeiras versões** e ela **ainda está em fase de testes**, então pode ter erros que ninguém encontrou ainda.
+> O InfinityDisk ainda está dando os primeiros passos. Esta é uma das **primeiras versões** e ela **ainda está em fase de testes**, então pode ter erros que ninguém encontrou ainda.
 >
 > **Regra de ouro: só coloque aqui o que você teria coragem de perder.** Nada de fotos de família, documentos pessoais, trabalhos ou o único backup de alguma coisa. Teste com cópias e com arquivos sem importância, e guarde o que é importante em outro lugar também.
 >
 > Use, teste, conte o que achou e ajude a deixar ele pronto para o dia a dia. Quando ele sair do beta, este aviso some.
 
-![Xerife TeleDisco: Telegram vira um HD ilimitado no seu PC](docs/imagens/00-capa.png)
+![InfinityDisk: Telegram vira um HD ilimitado no seu PC](docs/imagens/00-capa.png)
 
 ---
 
@@ -52,9 +51,9 @@
 
 ## O que é
 
-O **Xerife TeleDisco** monta o Telegram como uma **unidade de disco** no Windows. Depois do login, aparece no Explorador a unidade **TeleDisco (T:)**, igual a um pendrive: você copia, abre, renomeia e apaga arquivos normalmente. Por trás, cada arquivo vira uma mensagem no canal privado **Xerife TeleDisco**, criado sozinho na sua conta.
+O **InfinityDisk** monta o Telegram como uma **unidade de disco** no Windows. Depois do login, aparece no Explorador a unidade **InfinityDisk (T:)**, igual a um pendrive: você copia, abre, renomeia e apaga arquivos normalmente. Por trás, cada arquivo vira uma mensagem no canal privado **InfinityDisk**, criado sozinho na sua conta.
 
-O Telegram não limita o espaço total que você guarda, só o tamanho de cada arquivo (2 GB). O TeleDisco divide os arquivos maiores em partes automaticamente, então para você é **espaço ilimitado, sem limite de tamanho**.
+O Telegram não limita o espaço total que você guarda, só o tamanho de cada arquivo (2 GB). O InfinityDisk divide os arquivos maiores em partes automaticamente, então para você é **espaço ilimitado, sem limite de tamanho**.
 
 ![Tela principal com a unidade T: montada, 7.085 arquivos, 45 pastas e transferências em andamento](docs/imagens/01-unidade-montada.png)
 
@@ -62,8 +61,8 @@ O Telegram não limita o espaço total que você guarda, só o tamanho de cada a
 
 | Arquivo | Para quem |
 |---|---|
-| [**Xerife-TeleDisco-Instalador.exe**](../../releases/latest/download/Xerife-TeleDisco-Instalador.exe) | Instala com atalho, inicia com o Windows e já instala o WinFsp |
-| [**Xerife-TeleDisco-Portatil.exe**](../../releases/latest/download/Xerife-TeleDisco-Portatil.exe) | Roda sem instalar; guarda os dados na pasta `TeleDisco-dados` ao lado do .exe |
+| [**InfinityDisk-Instalador.exe**](../../releases/latest/download/InfinityDisk-Instalador.exe) | Instala com atalho, inicia com o Windows e já instala o WinFsp |
+| [**InfinityDisk-Portatil.exe**](../../releases/latest/download/InfinityDisk-Portatil.exe) | Roda sem instalar; guarda os dados na pasta `InfinityDisk-dados` ao lado do .exe |
 
 1. Baixe um dos arquivos acima (ou veja todas as versões em [Releases](../../releases)).
 2. Se aparecer "O Windows protegeu o computador", clique em **Mais informações › Executar assim mesmo** (o programa não tem assinatura digital paga).
@@ -78,7 +77,7 @@ O Telegram não limita o espaço total que você guarda, só o tamanho de cada a
 - **Login salvo:** entra sozinho ao abrir e depois de reiniciar o PC; sem internet, continua tentando sem perder o login.
 - **Unidade no Explorador:** letra à sua escolha, montada automaticamente.
 - **Envio direto, sem encher o disco C: (novo):** ao copiar para a unidade, o arquivo vai direto para o Telegram, sem cópia temporária nem cache no seu disco. Pode demorar mais, mas não ocupa espaço. Quem preferir pode ligar o modo **Com cache no disco** (cópia rápida e edição direta de arquivos) e escolher o tamanho e a pasta do cache, inclusive em outro disco.
-- **Criptografia opcional (nova):** ligando em Opções, cada arquivo é cifrado no seu PC (AES-256) antes de ir para o Telegram. Lá fica só um arquivo embaralhado com nome aleatório: ninguém abre, nem o próprio Telegram. Só abre pelo TeleDisco, com a sua conta e a sua senha.
+- **Criptografia opcional (nova):** ligando em Opções, cada arquivo é cifrado no seu PC (AES-256) antes de ir para o Telegram. Lá fica só um arquivo embaralhado com nome aleatório: ninguém abre, nem o próprio Telegram. Só abre pelo InfinityDisk, com a sua conta e a sua senha.
 - **Agenda de sincronização (nova):** sincronize a cada 5 minutos até 1 vez por dia, ou todo dia no horário que você escolher.
 - **Arquivos de qualquer tamanho:** divididos em partes de até 2 GB sem você perceber.
 - **Mover, renomear e copiar sem reenviar nada:** só o índice muda.
@@ -108,7 +107,7 @@ O Telegram não limita o espaço total que você guarda, só o tamanho de cada a
 
 ## Como funciona por dentro
 
-![Diagrama: Explorador, unidade local com rclone e WinFsp, motor do TeleDisco e canal privado no Telegram](docs/imagens/09-como-funciona.png)
+![Diagrama: Explorador, unidade local com rclone e WinFsp, motor do InfinityDisk e canal privado no Telegram](docs/imagens/09-como-funciona.png)
 
 ```
 Explorador do Windows ──► T: (WinFsp + rclone; envio direto, sem cache no disco)
@@ -117,7 +116,7 @@ Explorador do Windows ──► T: (WinFsp + rclone; envio direto, sem cache no 
                      servidor próprio (src/webdav.js)
                        │ índice: pastas/arquivos → mensagens   (src/index-store.js)
                        ▼
-                     Telegram — canal privado "Xerife TeleDisco"   (src/telegram.js, GramJS/MTProto)
+                     Telegram — canal privado "InfinityDisk"   (src/telegram.js, GramJS/MTProto)
 ```
 
 - Cada arquivo vira uma mensagem (documento) no canal privado; acima de 1,9 GB é dividido em partes.
@@ -129,7 +128,7 @@ Explorador do Windows ──► T: (WinFsp + rclone; envio direto, sem cache no 
 
 ## Chave oficial do Telegram (API)
 
-O Xerife TeleDisco é construído sobre a **API oficial do Telegram**, a mesma que o próprio Telegram disponibiliza publicamente para desenvolvedores criarem aplicativos (é assim que existem clientes alternativos, bots e ferramentas de backup).
+O InfinityDisk é construído sobre a **API oficial do Telegram**, a mesma que o próprio Telegram disponibiliza publicamente para desenvolvedores criarem aplicativos (é assim que existem clientes alternativos, bots e ferramentas de backup).
 
 Para usar essa API, o Telegram exige que cada aplicativo seja **registrado** no portal oficial de desenvolvedores, o [my.telegram.org](https://my.telegram.org) (*API development tools*). No registro, o Telegram fornece ao aplicativo uma chave própria, formada por dois valores:
 
@@ -138,16 +137,16 @@ Para usar essa API, o Telegram exige que cada aplicativo seja **registrado** no 
 | `api_id` | número que identifica o aplicativo perante o Telegram |
 | `api_hash` | código secreto que acompanha o `api_id` |
 
-O Xerife TeleDisco tem a **sua própria chave oficial**, registrada no my.telegram.org em nome do aplicativo "Xerife TeleDisco". Na prática, isso significa que:
+O InfinityDisk tem a **sua própria chave oficial**, registrada no my.telegram.org em nome do aplicativo "InfinityDisk". Na prática, isso significa que:
 
 - **A conexão é direta e oficial:** o programa conversa com os servidores do Telegram pelo protocolo oficial (MTProto, via a biblioteca [GramJS](https://github.com/gram-js/gramjs)), sem nenhum servidor intermediário.
 - **Ele não se passa por outro aplicativo:** não usa chaves de aplicativos oficiais do Telegram (Android, iPhone, Desktop), o que é proibido pelos termos e pode levar ao bloqueio de contas.
 - **A chave identifica o programa, não você:** ela não dá acesso a nenhuma conta. Cada pessoa entra com a própria conta (QR Code ou código do Telegram), e a sessão criada fica só no computador dela. No celular, em **Configurações › Dispositivos**, o login aparece como um dispositivo conectado e pode ser encerrado a qualquer momento.
 - **Ela vai embutida nos `.exe` da página de Releases**, por isso quem baixa o programa só precisa fazer o login, sem configurar nada.
 
-**Por que a chave não está neste repositório?** Os termos da API pedem que cada desenvolvedor mantenha o `api_hash` do seu aplicativo em sigilo. Se a chave ficasse pública, qualquer pessoa poderia usá-la em outros programas, e um uso abusivo poderia fazer o Telegram bloqueá-la, deixando o TeleDisco de todos sem funcionar. Por isso o arquivo `src/chave-api.dat` fica fora do git: quem compila a partir do código registra o próprio aplicativo no my.telegram.org e grava a sua chave (veja [Compilar a partir do código](#compilar-a-partir-do-código)).
+**Por que a chave não está neste repositório?** Os termos da API pedem que cada desenvolvedor mantenha o `api_hash` do seu aplicativo em sigilo. Se a chave ficasse pública, qualquer pessoa poderia usá-la em outros programas, e um uso abusivo poderia fazer o Telegram bloqueá-la, deixando o InfinityDisk de todos sem funcionar. Por isso o arquivo `src/chave-api.dat` fica fora do git: quem compila a partir do código registra o próprio aplicativo no my.telegram.org e grava a sua chave (veja [Compilar a partir do código](#compilar-a-partir-do-código)).
 
-> O Xerife TeleDisco usa a API oficial, mas não é um aplicativo feito pelo Telegram nem afiliado a ele.
+> O InfinityDisk usa a API oficial, mas não é um aplicativo feito pelo Telegram nem afiliado a ele.
 
 ## Perguntas frequentes
 
@@ -163,7 +162,7 @@ O Xerife TeleDisco tem a **sua própria chave oficial**, registrada no my.telegr
 
 **Por que a cópia para a unidade ficou mais lenta?** Desde a versão 0.10 a cópia vai **direto** para o Telegram, sem passar por cache no disco C:. A barra de cópia do Windows mostra a velocidade real do envio. Se preferir a cópia rápida (com cache no disco), escolha **Opções › Com cache no disco**.
 
-**E se eu esquecer a senha da criptografia?** Os arquivos cifrados não podem ser recuperados por ninguém, nem pela Xerife Tech. Por isso ela é opcional e vem desligada. Anote a senha em lugar seguro.
+**E se eu esquecer a senha da criptografia?** Os arquivos cifrados não podem ser recuperados por ninguém. Por isso ela é opcional e vem desligada. Anote a senha em lugar seguro.
 
 **Precisa do WinFsp?** Ele já vem junto. Sem ele o app usa o modo nativo do Windows, limitado a 50 MB por arquivo.
 
@@ -172,7 +171,7 @@ O Xerife TeleDisco tem a **sua própria chave oficial**, registrada no my.telegr
 Precisa de **Node.js 20+** e Windows.
 
 ```powershell
-git clone https://github.com/XerifeTech-code/xerife-teledisco.git
+git clone https://github.com/FutureBilionare/xerife-teledisco.git
 cd xerife-teledisco
 npm install
 ```
@@ -216,8 +215,8 @@ Regra importante de código: nunca use `fs.*Sync` em letras de unidade no proces
 - **Sessão cifrada pelo Windows** (DPAPI, via `safeStorage` do Electron), com cópia de segurança do arquivo de configuração. Perdeu o PC? Encerre a sessão no celular em Configurações › Dispositivos.
 - **Criptografia opcional dos arquivos** com senha sua: nem o Telegram consegue abrir o conteúdo.
 - **O programa nunca pede a senha da sua conta**, só o código do Telegram ou a senha de duas etapas, se você tiver.
-- **Sem telemetria** e sem servidor da Xerife Tech no meio: o PC fala direto com o Telegram.
-- **Versão beta:** o TeleDisco ainda está em testes. Não use como único lugar dos seus arquivos importantes. O Telegram também não foi criado como serviço de backup: mantenha cópia do que é insubstituível em mais de um lugar.
+- **Sem telemetria** e sem servidor no meio: o PC fala direto com o Telegram.
+- **Versão beta:** o InfinityDisk ainda está em testes. Não use como único lugar dos seus arquivos importantes. O Telegram também não foi criado como serviço de backup: mantenha cópia do que é insubstituível em mais de um lugar.
 
 ## Licença e créditos
 
@@ -225,4 +224,3 @@ Gratuito para uso pessoal e no trabalho; veja [LICENCA.txt](LICENCA.txt). Não �
 
 Usa: [Electron](https://www.electronjs.org/), [GramJS](https://github.com/gram-js/gramjs) (MIT), [rclone](https://rclone.org/) (MIT) e [WinFsp](https://winfsp.dev/) (GPLv3 com exceção FLOSS; licença em `vendor/LICENSE-winfsp.txt`).
 
-Criado por **Xerife Tech** · [youtube.com/@xerifetech](https://www.youtube.com/@xerifetech)

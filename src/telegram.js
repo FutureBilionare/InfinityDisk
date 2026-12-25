@@ -12,9 +12,9 @@ const { Previas } = require('./previas');
 const { aplicarCTR, novoCifrador } = require('./cifra');
 const crypto = require('crypto');
 
-const CHANNEL_TITLE = 'Xerife TeleDisco';
-const CHANNEL_MARK = '#teledisco-v1';
-const INDEX_FILE_NAME = 'teledisco-indice.json';
+const CHANNEL_TITLE = 'InfinityDisk';
+const CHANNEL_MARK = '#infinitydisk-v1';
+const INDEX_FILE_NAME = 'infinitydisk-indice.json';
 const CHUNK = 1024 * 1024; // 1 MiB por requisição (máximo do upload.GetFile)
 const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
@@ -49,7 +49,7 @@ class TelegramStorage {
     this.client = new TelegramClient(new StringSession(session || ''), this.apiId, this.apiHash, {
       connectionRetries: 10,
       autoReconnect: true,
-      deviceModel: 'Xerife TeleDisco',
+      deviceModel: 'InfinityDisk',
       appVersion: '0.10.0',
       systemVersion: 'Windows',
     });
@@ -191,7 +191,7 @@ class TelegramStorage {
     }
     const res = await this.client.invoke(new Api.channels.CreateChannel({
       title: CHANNEL_TITLE,
-      about: `Armazenamento da unidade Xerife TeleDisco. Não apague as mensagens daqui. ${CHANNEL_MARK}`,
+      about: `Armazenamento da unidade InfinityDisk. Não apague as mensagens daqui. ${CHANNEL_MARK}`,
       broadcast: true,
     }));
     const ch = res.chats.find((c) => c instanceof Api.Channel);
@@ -324,7 +324,7 @@ class TelegramStorage {
 
   async deleteMessages(ids, ref) {
     const list = [...new Set(ids)].filter((x) => Number.isInteger(x));
-    if (ref && ref.type !== 'channel') return; // só apaga nos canais do TeleDisco
+    if (ref && ref.type !== 'channel') return; // só apaga nos canais do InfinityDisk
     const canal = ref ? new Api.InputChannel({ channelId: bigInt(ref.id), accessHash: bigInt(ref.hash || 0) }) : this.peer;
     const pre = ref ? `channel${ref.id}` : 'tdc';
     for (let i = 0; i < list.length; i += 100) {
@@ -338,7 +338,7 @@ class TelegramStorage {
   async criarCanal(titulo) {
     const res = await this.client.invoke(new Api.channels.CreateChannel({
       title: String(titulo).slice(0, 128),
-      about: 'Pasta da unidade Xerife TeleDisco. O que você enviar aqui aparece na pasta do computador. #teledisco-pasta',
+      about: 'Pasta da unidade InfinityDisk. O que você enviar aqui aparece na pasta do computador. #infinitydisk-pasta',
       broadcast: true,
     }));
     const ch = res.chats.find((c) => c instanceof Api.Channel);
@@ -373,7 +373,7 @@ class TelegramStorage {
     }
   }
 
-  /** Canais privados (não grupos) criados por você, menos o canal principal do TeleDisco. */
+  /** Canais privados (não grupos) criados por você, menos o canal principal do InfinityDisk. */
   async meusCanais() {
     const principal = this.peer && this.peer.channelId ? this.peer.channelId.toString() : null;
     const lista = [];
@@ -395,7 +395,7 @@ class TelegramStorage {
   }
 
   // ---------- Leitura ----------
-  /** InputPeer de uma conversa (ref salvo no índice) ou o canal do TeleDisco. */
+  /** InputPeer de uma conversa (ref salvo no índice) ou o canal do InfinityDisk. */
   _peerDe(ref) {
     if (!ref) return this.peer;
     if (ref.type === 'self') return new Api.InputPeerSelf();
@@ -405,7 +405,7 @@ class TelegramStorage {
     throw new Error('Conversa desconhecida');
   }
 
-  /** Aceita o número da mensagem (canal do TeleDisco) ou a parte do índice {msgId, chat, thumb}. */
+  /** Aceita o número da mensagem (canal do InfinityDisk) ou a parte do índice {msgId, chat, thumb}. */
   async _message(part, fresh) {
     const ref = typeof part === 'object' ? part.chat : null;
     const msgId = typeof part === 'object' ? part.msgId : part;
@@ -590,7 +590,7 @@ class TelegramStorage {
   }
 
   // ---------- Sincronização: conversas e mídia ----------
-  /** Mensagens Salvas + canais e grupos da conta (menos o canal do próprio TeleDisco). */
+  /** Mensagens Salvas + canais e grupos da conta (menos o canal do próprio InfinityDisk). */
   async listarConversas() {
     const meuCanal = this.peer && this.peer.channelId ? this.peer.channelId.toString() : null;
     const lista = [{ key: 'self', title: 'Mensagens Salvas', kind: 'salvas', ref: { type: 'self' }, criador: true }];

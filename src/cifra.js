@@ -14,7 +14,7 @@ function derivar(senha, sal) {
 }
 
 /** Impressão digital curta da chave (não revela a chave): saber se a chave guardada é a da conta. */
-const idChave = (k) => crypto.createHash('sha256').update(Buffer.concat([Buffer.from('teledisco-id'), k])).digest('hex').slice(0, 16);
+const idChave = (k) => crypto.createHash('sha256').update(Buffer.concat([Buffer.from('infinitydisk-id'), k])).digest('hex').slice(0, 16);
 
 /** Cria a chave-mestra e o pacote que vai no índice. */
 function criarCofre(senha) {

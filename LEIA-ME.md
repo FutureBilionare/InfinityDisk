@@ -1,4 +1,4 @@
-# Xerife TeleDisco — notas de desenvolvimento (v0.10.0 beta)
+# InfinityDisk — notas de desenvolvimento (v0.10.0 beta)
 
 Visão geral, download, prints e como compilar: veja o [README.md](README.md).
 
@@ -10,14 +10,14 @@ Visão geral, download, prints e como compilar: veja o [README.md](README.md).
   `node build/definir-chave.js <api_id> <api_hash>`. Nunca usar chaves de apps oficiais do Telegram.
 - Nenhum dado pessoal no app publicado: exemplos de telefone sempre `+55 00 00000-0000`.
 - `vendor/rclone.exe` e `vendor/winfsp.msi` vão embutidos no .exe, mas não ficam no git.
-- Dados do app: instalado → `%APPDATA%\xerife-teledisco\dados`; portátil → `TeleDisco-dados` ao lado do .exe
+- Dados do app: instalado → `%APPDATA%\infinitydisk\dados`; portátil → `InfinityDisk-dados` ao lado do .exe
   (`registro.log` ali ajuda no diagnóstico).
 
 ## Comandos
 
 - `rodar.bat` — modo desenvolvimento
 - `npm test` — testes (sync, pastas, login/cache, ícones e unidade real com armazenamento falso; esse último precisa do WinFsp)
-- `build.bat` — gera `dist\Xerife-TeleDisco-<versão>-instalador.exe` e `-portatil.exe`
+- `build.bat` — gera `dist\InfinityDisk-<versão>-instalador.exe` e `-portatil.exe`
 - `publicar-github.ps1` — envia código + Release com os dois .exe (nomes fixos para o link "latest")
 
 ## Histórico

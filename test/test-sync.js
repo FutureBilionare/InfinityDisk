@@ -66,7 +66,7 @@ const tg = {
   index.putFile('/meu.txt', { size: 3, parts: [{ msgId: 999, size: 3 }] });
   await srv._deleteOrphans(index.remove(raiz + '/Fotos/foto_1.jpg'));
   await srv._deleteOrphans(index.remove('/meu.txt'));
-  assert.deepStrictEqual(apagadas, [999], 'só a mensagem do canal do TeleDisco pode ser apagada');
+  assert.deepStrictEqual(apagadas, [999], 'só a mensagem do canal do InfinityDisk pode ser apagada');
   console.log('OK: apagar na unidade não apaga a mensagem original');
 
   // mesclagem entre 2 computadores

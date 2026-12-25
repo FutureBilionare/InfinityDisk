@@ -43,7 +43,7 @@ class Pastas {
   entrada(top) { return top ? this.mapa()[keyOf(top)] || null : null; }
   porCanal(id) { return Object.values(this.mapa()).find((x) => x.ref && String(x.ref.id) === String(id)) || null; }
 
-  /** Canal onde guardar um arquivo novo em p (null = canal principal do TeleDisco). Cria o canal se precisar. */
+  /** Canal onde guardar um arquivo novo em p (null = canal principal do InfinityDisk). Cria o canal se precisar. */
   async canalPara(p) {
     const top = this.topo(p);
     if (!top || norm(p) === top) return null;

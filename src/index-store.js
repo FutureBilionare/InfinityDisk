@@ -59,7 +59,7 @@ class IndexStore {
   }
 
   toJSON() {
-    return { app: 'xerife-teledisco', version: 1, rev: this.rev, savedAt: Date.now(), nodes: [...this.nodes.values()], meta: this.meta };
+    return { app: 'infinitydisk', version: 1, rev: this.rev, savedAt: Date.now(), nodes: [...this.nodes.values()], meta: this.meta };
   }
 
   _insert(node) {

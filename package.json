@@ -1,9 +1,9 @@
 {
-  "name": "xerife-teledisco",
+  "name": "infinitydisk",
   "version": "0.10.0",
-  "description": "Xerife TeleDisco - use o Telegram como uma unidade de disco ilimitada no Windows",
+  "description": "InfinityDisk - use o Telegram como uma unidade de disco ilimitada no Windows",
   "main": "main.js",
-  "author": "Xerife Tech",
+  "author": "InfinityDisk",
   "license": "MIT",
   "private": true,
   "scripts": {
@@ -12,9 +12,9 @@
     "dist": "node build/limpar-dist.js && electron-builder --win nsis portable && node build/limpar-dist.js"
   },
   "build": {
-    "appId": "tech.xerife.teledisco",
-    "productName": "Xerife TeleDisco",
-    "copyright": "Criado por Xerife Tech",
+    "appId": "app.infinitydisk",
+    "productName": "InfinityDisk",
+    "copyright": "InfinityDisk",
     "files": [
       "main.js",
       "preload.js",
@@ -52,11 +52,11 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Xerife TeleDisco",
-      "artifactName": "Xerife-TeleDisco-${version}-instalador.${ext}"
+      "shortcutName": "InfinityDisk",
+      "artifactName": "InfinityDisk-${version}-instalador.${ext}"
     },
     "portable": {
-      "artifactName": "Xerife-TeleDisco-${version}-portatil.${ext}"
+      "artifactName": "InfinityDisk-${version}-portatil.${ext}"
     }
   },
   "dependencies": {
