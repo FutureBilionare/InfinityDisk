@@ -9,9 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest/download/InfinityDisk-Instalador.exe"><b>⬇ Windows Instalador (.exe)</b></a> &nbsp;·&nbsp;
-  <a href="../../releases/latest/download/InfinityDisk-Portatil.exe"><b>⬇ Windows Portátil (.exe)</b></a> &nbsp;·&nbsp;
-  <a href="../../releases/latest/download/InfinityDisk-0.10.1-linux.tar.xz"><b>⬇ Linux (.tar.xz)</b></a>
+  <a href="../../releases/latest"><b>⬇ Baixar para Windows (setup.exe) ou Linux (AppImage/.deb)</b></a>
 </p>
 
 ## Interface
@@ -32,7 +30,7 @@
 
 ## Rodar no Windows
 
-Baixe `InfinityDisk-Instalador.exe` ou `InfinityDisk-Portatil.exe` na [página de Releases](../../releases/latest).
+Baixe o arquivo `x64-setup.exe` na [página de Releases](../../releases/latest). As próximas versões chegam pelo próprio app.
 
 ## Rodar no Linux (Kubuntu)
 

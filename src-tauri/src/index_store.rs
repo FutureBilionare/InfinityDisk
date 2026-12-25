@@ -168,12 +168,24 @@ fn agora_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+fn ja_normalizado(p: &str) -> bool {
+    if p == "/" {
+        return true;
+    }
+    if !p.starts_with('/') || p.ends_with('/') || p.contains('\\') || p.contains("//") {
+        return false;
+    }
+    !p.split('/').skip(1).any(|s| s == "." || s == "..")
+}
+
 /// Normaliza caminho POSIX removendo barras duplicadas, `.` e `..`.
 #[must_use]
 pub fn norm(p: &str) -> String {
-    let trocado = p.replace('\\', "/");
-    let mut partes: Vec<&str> = Vec::new();
-    for seg in trocado.split('/') {
+    if ja_normalizado(p) {
+        return p.to_string();
+    }
+    let mut partes: Vec<&str> = Vec::with_capacity(8);
+    for seg in p.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -183,12 +195,23 @@ pub fn norm(p: &str) -> String {
             partes.push(seg);
         }
     }
-    format!("/{}", partes.join("/"))
+    let mut out = String::with_capacity(p.len().max(1));
+    out.push('/');
+    for (i, seg) in partes.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 /// Chave canonica sem diferenciar maiusculas/minusculas (compativel com Windows).
 #[must_use]
 pub fn key_of(p: &str) -> String {
+    if ja_normalizado(p) {
+        return p.to_lowercase();
+    }
     norm(p).to_lowercase()
 }
 
@@ -773,6 +796,30 @@ impl IndexStore {
             }
         }
         usados
+    }
+
+    /// Conta arquivos por pasta raiz (`"/fotos" -> 42`) em uma unica passada O(N) sem realocacoes por no.
+    #[must_use]
+    pub fn contar_arquivos_por_topo(&self) -> HashMap<String, usize> {
+        let mut contagem: HashMap<String, usize> = HashMap::new();
+        for (k, no) in &self.nodes {
+            if !no.eh_arquivo() {
+                continue;
+            }
+            let Some(resto) = k.strip_prefix('/') else {
+                continue;
+            };
+            let Some(pos) = resto.find('/') else {
+                continue;
+            };
+            let topo_chave = &k[..=pos];
+            if let Some(c) = contagem.get_mut(topo_chave) {
+                *c += 1;
+            } else {
+                contagem.insert(topo_chave.to_string(), 1);
+            }
+        }
+        contagem
     }
 
     /// Contagem de arquivos, pastas (excluindo `/`) e total de bytes.

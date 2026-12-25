@@ -199,6 +199,14 @@ async fn listar_arquivos_pasta(
 }
 
 #[tauri::command]
+async fn obter_miniatura(
+    state: State<'_, AppState>,
+    payload: &str,
+) -> Result<Option<String>, String> {
+    state.engine.obter_miniatura(payload).await
+}
+
+#[tauri::command]
 async fn apagar_arquivos_bulk(
     state: State<'_, AppState>,
     payload: Vec<String>,
@@ -293,7 +301,10 @@ async fn verificar_atualizacao(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<InfoAtualizacao, String> {
-    let info = updater::verificar_atualizacao(&app).await?;
+    let (info, aviso) = updater::verificar_atualizacao(&app).await?;
+    if let Some(msg) = aviso {
+        state.engine.log(msg).await;
+    }
     state.engine.definir_atualizacao(info.clone()).await;
     Ok(info)
 }
@@ -303,6 +314,47 @@ async fn instalar_atualizacao(app: AppHandle) -> Result<InfoAtualizacao, String>
     updater::instalar_atualizacao(&app).await
 }
 
+async fn checar_atualizacao_silencioso(eng: &Arc<Engine>, app: &AppHandle) {
+    if let Ok((info, aviso)) = updater::verificar_atualizacao(app).await {
+        if let Some(msg) = aviso {
+            eng.log(msg).await;
+        }
+        eng.definir_atualizacao(info).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn garantir_icone_desktop_linux() {
+    const ICONE_128: &[u8] = include_bytes!("../icons/128x128.png");
+    let Some(data_dir) = dirs::data_local_dir() else {
+        return;
+    };
+    let icone_dir = data_dir.join("icons/hicolor/128x128/apps");
+    let icone_path = icone_dir.join("app.infinitydisk.png");
+    if !icone_path.exists() && std::fs::create_dir_all(&icone_dir).is_ok() {
+        let _ = std::fs::write(&icone_path, ICONE_128);
+    }
+    let sistema_desktop = PathBuf::from("/usr/share/applications/app.infinitydisk.desktop");
+    let apps_dir = data_dir.join("applications");
+    let desktop_path = apps_dir.join("app.infinitydisk.desktop");
+    if !sistema_desktop.exists() && !desktop_path.exists() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        if std::fs::create_dir_all(&apps_dir).is_ok() {
+            let desktop = format!(
+                "[Desktop Entry]\nType=Application\nName=InfinityDisk\nExec=\"{}\"\nIcon={}\nStartupWMClass=app.infinitydisk\nNoDisplay=true\nTerminal=false\n",
+                exe.display(),
+                icone_path.display()
+            );
+            let _ = std::fs::write(&desktop_path, desktop);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn garantir_icone_desktop_linux() {}
+
 fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         eng.associar_app(app.clone()).await;
@@ -311,9 +363,7 @@ fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
         let eng_upd = Arc::clone(&eng);
         let app_upd = app.clone();
         tokio::spawn(async move {
-            if let Ok(info) = updater::verificar_atualizacao(&app_upd).await {
-                eng_upd.definir_atualizacao(info).await;
-            }
+            checar_atualizacao_silencioso(&eng_upd, &app_upd).await;
         });
         let _ = eng.resume().await;
         let _ = eng.refresh_letters().await;
@@ -323,6 +373,13 @@ fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
             intervalo.tick().await;
             minuto = minuto.saturating_add(1);
             eng.tick_fundo(minuto).await;
+            if minuto % 360 == 0 {
+                let eng_u = Arc::clone(&eng);
+                let app_u = app.clone();
+                tokio::spawn(async move {
+                    checar_atualizacao_silencioso(&eng_u, &app_u).await;
+                });
+            }
         }
     });
 }
@@ -340,7 +397,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(AppState { engine })
         .setup(move |app| {
-            if let (Some(win), Some(icon)) = (app.get_webview_window("main"), app.default_window_icon().cloned()) {
+            garantir_icone_desktop_linux();
+            if let (Some(win), Some(icon)) = (
+                app.get_webview_window("main"),
+                app.default_window_icon().cloned(),
+            ) {
                 let _ = win.set_icon(icon);
             }
             iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
@@ -368,6 +429,7 @@ pub fn run() {
             reativar_pasta,
             apagar_pasta_completo,
             listar_arquivos_pasta,
+            obter_miniatura,
             apagar_arquivos_bulk,
             sair,
             abrir_dados,

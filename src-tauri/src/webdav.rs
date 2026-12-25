@@ -20,7 +20,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -31,6 +31,8 @@ use tokio_stream::wrappers::ReceiverStream;
 pub const PART_SIZE: u64 = 1900 * 1024 * 1024;
 const FAKE_TOTAL: u64 = 1_125_899_906_842_624; // 1 PiB
 const CARENCIA_APAGAR_PADRAO_MS: u64 = 2 * 60 * 1000;
+const INTERVALO_EVENTO_PROGRESSO_MS: u64 = 250;
+const BLOCO_STREAM_PARALELO: u64 = CHUNK_DOWNLOAD * 4;
 const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -69,6 +71,7 @@ pub struct DriveContext {
     pub carencia_apagar_ms: u64,
     pub cifrar_envios: Arc<AtomicBool>,
     pub ativas: Arc<Mutex<HashMap<String, AtividadeTransferencia>>>,
+    ultimo_evento_ms: Arc<AtomicU64>,
     pub eventos_tx: mpsc::UnboundedSender<EventoDrive>,
 }
 
@@ -150,6 +153,7 @@ impl DriveContext {
             carencia_apagar_ms: CARENCIA_APAGAR_PADRAO_MS,
             cifrar_envios,
             ativas: Arc::new(Mutex::new(HashMap::new())),
+            ultimo_evento_ms: Arc::new(AtomicU64::new(0)),
             eventos_tx,
         }
     }
@@ -183,7 +187,16 @@ impl DriveContext {
                 it.done = done;
             }
         }
-        let _ = self.eventos_tx.send(EventoDrive::AtividadeMudou);
+        let agora = agora_ms();
+        let anterior = self.ultimo_evento_ms.load(Ordering::Relaxed);
+        if agora.saturating_sub(anterior) >= INTERVALO_EVENTO_PROGRESSO_MS
+            && self
+                .ultimo_evento_ms
+                .compare_exchange(anterior, agora, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.eventos_tx.send(EventoDrive::AtividadeMudou);
+        }
     }
 
     fn untrack(&self, id: &str) {
@@ -410,8 +423,8 @@ async fn tratar_propfind(ctx: &DriveContext, headers: &HeaderMap, caminho: &str)
         let usado = (no.path == "/").then(|| idx.stats().bytes);
         (no, filhos, usado)
     };
-    let mut xml =
-        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+    let mut xml = String::with_capacity(256 + filhos.len().saturating_mul(380));
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
     xml.push_str(&prop_xml(&no, usado));
     for f in &filhos {
         xml.push_str(&prop_xml(f, None));
@@ -586,6 +599,7 @@ fn criar_stream_leitura(ctx: DriveContext, no: NoIndice, start: u64, end: u64) -
     tokio::spawn(async move {
         let mut part_start = 0u64;
         let mut lidos = 0u64;
+        let mut blocos_consec = 0u32;
         let partes = no.parts.unwrap_or_default();
         'outer: for part in partes {
             let part_end = part_start.saturating_add(part.size).saturating_sub(1);
@@ -594,14 +608,18 @@ fn criar_stream_leitura(ctx: DriveContext, no: NoIndice, start: u64, end: u64) -
                 let rel_e = end.min(part_end) - part_start;
                 let mut cursor = rel_s;
                 while cursor <= rel_e {
-                    let fim_bloco = cursor
-                        .saturating_add(CHUNK_DOWNLOAD)
-                        .saturating_sub(1)
-                        .min(rel_e);
+                    // Leituras pequenas (icones/cabecalhos) puxam 1 MiB; streaming continuo acelera 4x em paralelo.
+                    let janela = if blocos_consec >= 2 {
+                        BLOCO_STREAM_PARALELO
+                    } else {
+                        CHUNK_DOWNLOAD
+                    };
+                    let fim_bloco = cursor.saturating_add(janela).saturating_sub(1).min(rel_e);
                     match ctx.storage.read_range(&part, cursor, fim_bloco).await {
                         Ok(bytes) if !bytes.is_empty() => {
                             let n = bytes.len() as u64;
                             lidos = lidos.saturating_add(n);
+                            blocos_consec = blocos_consec.saturating_add(1);
                             ctx.atualizar_progresso(&track_id, lidos);
                             if tx.send(Ok(Bytes::from(bytes))).await.is_err() {
                                 break 'outer;
@@ -804,12 +822,9 @@ async fn tratar_put(ctx: &DriveContext, req: Request<Body>, caminho: &str) -> Re
         .load(Ordering::Acquire)
         .then(|| ctx.storage.chave_cifra())
         .flatten();
-    let canal_ref = {
-        let mut idx = ctx.indice.lock().await;
-        match pastas::canal_para(&ctx.storage, &mut idx, caminho).await {
-            Ok(c) => c,
-            Err(e) => return resposta_simples(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
+    let canal_ref = match pastas::canal_para_lock_safe(&ctx.storage, &ctx.indice, caminho).await {
+        Ok(c) => c,
+        Err(e) => return resposta_simples(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let mut st = EstadoPut::novo(ctx, caminho, total, chave, canal_ref);
     if let Err(e) = consumir_stream_put(ctx, &mut st, req.into_body()).await {
@@ -912,7 +927,9 @@ async fn tratar_mkcol(ctx: &DriveContext, caminho: &str) -> Response<Body> {
     }
     let _ = ctx.eventos_tx.send(EventoDrive::IndiceAlterado);
     if let Some(top) = pastas::topo(caminho) {
-        let _ = ctx.eventos_tx.send(EventoDrive::PastaPendente(top));
+        if !pastas::eh_pasta_oculta_sistema(&top) {
+            let _ = ctx.eventos_tx.send(EventoDrive::PastaPendente(top));
+        }
     }
     resposta_simples(StatusCode::CREATED, "")
 }

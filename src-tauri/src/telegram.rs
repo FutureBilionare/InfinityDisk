@@ -2,7 +2,7 @@
 //! `grammers-session`, `grammers-tl-types`), cache de previas em disco e backend em memoria
 //! para testes ponta a ponta.
 
-use crate::cifra::{aplicar_ctr, novo_cifrador, CifradorFluxo};
+use crate::cifra::{aplicar_ctr, aplicar_ctr_em_lugar, novo_cifrador, CifradorFluxo};
 use crate::config::CanalConfig;
 use crate::index_store::{ChatRef, IndiceJson, Parte};
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64_URL};
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
@@ -41,6 +41,10 @@ pub const CHUNK_DOWNLOAD: u64 = 1024 * 1024;
 pub const UP_PARTE: usize = 512 * 1024;
 pub const UP_GRANDE: u64 = 10 * 1024 * 1024;
 const UP_PARALELO: usize = 6;
+const DOWN_PARALELO: usize = 4;
+const THUMB_PARALELO: usize = 4;
+const MAX_THUMB_BYTES_DIRETO: u64 = 6 * 1024 * 1024;
+const MAX_THUMB_MEM_ITENS: usize = 200;
 const MAX_DIALOGS: usize = 2000;
 const MAX_MENSAGENS_VARREDURA: usize = 100_000;
 const MAX_MSG_CACHE: usize = 4096;
@@ -624,17 +628,76 @@ impl Previas {
 struct LocalizacaoCache {
     dc_id: i32,
     location: tl::enums::InputFileLocation,
+    thumb_location: Option<tl::enums::InputFileLocation>,
     atualizado_em: Instant,
 }
 
-/// Cliente `MTProto` real baseado na familia `grammers`.
+struct GuardaRunner(Arc<AtomicBool>);
+
+impl Drop for GuardaRunner {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct PoolAtivo {
+    client: Client,
+    vivo: Arc<AtomicBool>,
+    runner_task: JoinHandle<()>,
+    updates_task: JoinHandle<()>,
+}
+
+impl PoolAtivo {
+    fn iniciar(
+        session: &Arc<JsonSession>,
+        api_id: i32,
+        login_token_notify: &Arc<Notify>,
+    ) -> Self {
+        let params = ConnectionParams {
+            device_model: "InfinityDisk".to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            ..ConnectionParams::default()
+        };
+        let pool = SenderPool::with_configuration(Arc::clone(session), api_id, params);
+        let client = Client::new(pool.handle);
+        let vivo = Arc::new(AtomicBool::new(true));
+        let vivo_task = Arc::clone(&vivo);
+        let runner_task = tokio::spawn(async move {
+            let _guarda = GuardaRunner(vivo_task);
+            pool.runner.run().await;
+        });
+        let notify_clone = Arc::clone(login_token_notify);
+        let mut updates_rx = pool.updates;
+        let updates_task = tokio::spawn(async move {
+            while let Some(upd) = updates_rx.recv().await {
+                if contem_update_login_token(&upd) {
+                    notify_clone.notify_waiters();
+                }
+            }
+        });
+        Self {
+            client,
+            vivo,
+            runner_task,
+            updates_task,
+        }
+    }
+
+    fn encerrar(&self) {
+        self.vivo.store(false, Ordering::Release);
+        self.client.disconnect();
+        self.runner_task.abort();
+        self.updates_task.abort();
+    }
+}
+
+/// Cliente `MTProto` real baseado na familia `grammers`, com supervisao automatica do `SenderPoolRunner`.
 pub struct TelegramStorage {
     api_id: i32,
     api_hash: String,
     session: Arc<JsonSession>,
-    client: Client,
-    runner_task: Mutex<Option<JoinHandle<()>>>,
-    updates_task: Mutex<Option<JoinHandle<()>>>,
+    pool: RwLock<PoolAtivo>,
+    encerrado: AtomicBool,
     login_token_notify: Arc<Notify>,
     peer: RwLock<Option<CanalConfig>>,
     login_token: AsyncMutex<Option<LoginToken>>,
@@ -642,10 +705,13 @@ pub struct TelegramStorage {
     chave_cifra: RwLock<Option<[u8; 32]>>,
     loc_cache: Mutex<HashMap<String, LocalizacaoCache>>,
     previas: RwLock<Option<Arc<Previas>>>,
+    thumb_dir: RwLock<Option<PathBuf>>,
+    thumb_mem: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    thumb_sem: Arc<Semaphore>,
 }
 
 impl TelegramStorage {
-    /// Inicializa o pool `MTProto` e escuta atualizacoes de login por QR em segundo plano.
+    /// Inicializa o pool `MTProto` supervisionado e escuta atualizacoes de login por QR em segundo plano.
     ///
     /// # Errors
     /// Retorna erro se a sessao salva nao puder ser desserializada.
@@ -663,26 +729,11 @@ impl TelegramStorage {
             Some(raw) if !raw.trim().is_empty() => Arc::new(JsonSession::importar_json(raw)?),
             _ => Arc::new(JsonSession::nova()),
         };
-        let params = ConnectionParams {
-            device_model: "InfinityDisk".to_string(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            ..ConnectionParams::default()
-        };
-        let pool = SenderPool::with_configuration(Arc::clone(&session), api_id, params);
-        let client = Client::new(pool.handle);
-        let runner_task = tokio::spawn(async move {
-            pool.runner.run().await;
-        });
         let login_token_notify = Arc::new(Notify::new());
-        let notify_clone = Arc::clone(&login_token_notify);
-        let mut updates_rx = pool.updates;
-        let updates_task = tokio::spawn(async move {
-            while let Some(upd) = updates_rx.recv().await {
-                if contem_update_login_token(&upd) {
-                    notify_clone.notify_waiters();
-                }
-            }
-        });
+        let pool = PoolAtivo::iniciar(&session, api_id, &login_token_notify);
+        let thumb_dir = cache_dir
+            .as_ref()
+            .and_then(|d| d.parent().map(|p| p.join("thumbs")));
         let previas = cache_dir.and_then(|d| {
             (limite_previas_bytes > 0).then(|| Arc::new(Previas::abrir(d, limite_previas_bytes)))
         });
@@ -690,9 +741,8 @@ impl TelegramStorage {
             api_id,
             api_hash,
             session,
-            client,
-            runner_task: Mutex::new(Some(runner_task)),
-            updates_task: Mutex::new(Some(updates_task)),
+            pool: RwLock::new(pool),
+            encerrado: AtomicBool::new(false),
             login_token_notify,
             peer: RwLock::new(None),
             login_token: AsyncMutex::new(None),
@@ -700,7 +750,108 @@ impl TelegramStorage {
             chave_cifra: RwLock::new(None),
             loc_cache: Mutex::new(HashMap::new()),
             previas: RwLock::new(previas),
+            thumb_dir: RwLock::new(thumb_dir),
+            thumb_mem: Mutex::new(HashMap::new()),
+            thumb_sem: Arc::new(Semaphore::new(THUMB_PARALELO)),
         })
+    }
+
+    /// Indica se o `SenderPoolRunner` esta ativo.
+    #[must_use]
+    pub fn pool_ativo(&self) -> bool {
+        !self.encerrado.load(Ordering::Acquire)
+            && self
+                .pool
+                .read()
+                .is_ok_and(|g| g.vivo.load(Ordering::Acquire))
+    }
+
+    /// Retorna um `Client` saudavel, recriando o `SenderPool` atomicamente se o runner anterior tiver morrido.
+    fn client_ativo(&self) -> Client {
+        if let Ok(g) = self.pool.read() {
+            if g.vivo.load(Ordering::Acquire) || self.encerrado.load(Ordering::Acquire) {
+                return g.client.clone();
+            }
+        }
+        self.recriar_pool().unwrap_or_else(|_| {
+            self.pool
+                .read()
+                .expect("lock de pool")
+                .client
+                .clone()
+        })
+    }
+
+    /// Recria o `SenderPool` + `Client` sobre a mesma `JsonSession` com lock curto e atomico.
+    ///
+    /// # Errors
+    /// Retorna erro se o cliente ja tiver sido encerrado explicitamente (`disconnect`).
+    pub fn recriar_pool(&self) -> Result<Client, String> {
+        if self.encerrado.load(Ordering::Acquire) {
+            return Err("Conexao com o Telegram encerrada.".to_string());
+        }
+        let mut g = self
+            .pool
+            .write()
+            .map_err(|_| "Lock do pool MTProto envenenado.".to_string())?;
+        if self.encerrado.load(Ordering::Acquire) {
+            return Err("Conexao com o Telegram encerrada.".to_string());
+        }
+        let novo = PoolAtivo::iniciar(&self.session, self.api_id, &self.login_token_notify);
+        let antigo = std::mem::replace(&mut *g, novo);
+        antigo.encerrar();
+        Ok(g.client.clone())
+    }
+
+    async fn invocar_resiliente<R>(&self, req: &R, timeout_seg: u64) -> Result<R::Return, InvocationError>
+    where
+        R: tl::RemoteCall,
+    {
+        for tentativa in 0..2 {
+            let cli = self.client_ativo();
+            let res = match timeout(Duration::from_secs(timeout_seg), cli.invoke(req)).await {
+                Ok(r) => r,
+                Err(_) => return Err(InvocationError::Dropped("timeout")),
+            };
+            match res {
+                Err(InvocationError::Dropped(_))
+                    if tentativa == 0 && !self.encerrado.load(Ordering::Acquire) =>
+                {
+                    let _ = self.recriar_pool();
+                }
+                outro => return outro,
+            }
+        }
+        Err(InvocationError::Dropped("pool indisponivel"))
+    }
+
+    async fn invocar_dc_resiliente<R>(
+        &self,
+        dc_id: i32,
+        req: &R,
+        timeout_seg: u64,
+    ) -> Result<R::Return, InvocationError>
+    where
+        R: tl::RemoteCall,
+    {
+        for tentativa in 0..2 {
+            let cli = self.client_ativo();
+            let res = match timeout(Duration::from_secs(timeout_seg), cli.invoke_in_dc(dc_id, req))
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => return Err(InvocationError::Dropped("timeout")),
+            };
+            match res {
+                Err(InvocationError::Dropped(_))
+                    if tentativa == 0 && !self.encerrado.load(Ordering::Acquire) =>
+                {
+                    let _ = self.recriar_pool();
+                }
+                outro => return outro,
+            }
+        }
+        Err(InvocationError::Dropped("pool indisponivel"))
     }
 
     /// Exporta a sessao atual em JSON para persistencia cifrada.
@@ -739,17 +890,30 @@ impl TelegramStorage {
             .and_then(|g| g.as_ref().map(|p| p.info()))
     }
 
-    /// Limpa o cache de previas em disco.
+    /// Limpa o cache de previas e miniaturas em disco e memoria.
     pub fn limpar_previas(&self) {
         if let Ok(g) = self.previas.read() {
             if let Some(p) = g.as_ref() {
                 p.limpar();
             }
         }
+        if let Ok(mut m) = self.thumb_mem.lock() {
+            m.clear();
+        }
+        if let Ok(g) = self.thumb_dir.read() {
+            if let Some(dir) = g.as_ref() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     /// Reconfigura a pasta/limite de previas sem reconectar.
     pub fn configurar_previas(&self, dir: Option<PathBuf>, limite_bytes: u64) {
+        if let Ok(mut td) = self.thumb_dir.write() {
+            *td = dir
+                .as_ref()
+                .and_then(|d| d.parent().map(|p| p.join("thumbs")));
+        }
         if let Ok(mut g) = self.previas.write() {
             if limite_bytes == 0 {
                 if let Some(p) = g.as_ref() {
@@ -772,15 +936,15 @@ impl TelegramStorage {
     /// # Errors
     /// Retorna erro quando ha falha de rede ou tempo esgotado.
     pub async fn sessao_valida(&self) -> Result<bool, String> {
-        let res = timeout(
-            Duration::from_secs(25),
-            self.client.invoke(&tl::functions::updates::GetState {}),
-        )
-        .await
-        .map_err(|_| "Tempo esgotado ao validar sessao no Telegram.".to_string())?;
-        match res {
+        match self
+            .invocar_resiliente(&tl::functions::updates::GetState {}, 25)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(InvocationError::Rpc(rpc)) if rpc.code == 401 => Ok(false),
+            Err(InvocationError::Dropped("timeout")) => {
+                Err("Tempo esgotado ao validar sessao no Telegram.".to_string())
+            }
             Err(e) => Err(traduzir_erro_tg(&e.to_string())),
         }
     }
@@ -790,21 +954,39 @@ impl TelegramStorage {
     /// # Errors
     /// Retorna erro se a chamada ao Telegram falhar.
     pub async fn me(&self) -> Result<UsuarioTg, String> {
-        let u = timeout(Duration::from_secs(30), self.client.get_me())
-            .await
-            .map_err(|_| "Tempo esgotado ao consultar conta no Telegram.".to_string())?
-            .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
-        let nome = match (u.first_name(), u.last_name()) {
-            (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
-            (Some(f), _) => f.to_string(),
-            _ => String::new(),
-        };
-        Ok(UsuarioTg {
-            id: u.id().bare_id_unchecked().to_string(),
-            name: nome,
-            username: u.username().unwrap_or_default().to_string(),
-            phone: u.phone().unwrap_or_default().to_string(),
-        })
+        let mut ultimo_err = String::new();
+        for tentativa in 0..2 {
+            let cli = self.client_ativo();
+            match timeout(Duration::from_secs(30), cli.get_me()).await {
+                Ok(Ok(u)) => {
+                    let nome = match (u.first_name(), u.last_name()) {
+                        (Some(f), Some(l)) if !l.is_empty() => format!("{f} {l}"),
+                        (Some(f), _) => f.to_string(),
+                        _ => String::new(),
+                    };
+                    return Ok(UsuarioTg {
+                        id: u.id().bare_id_unchecked().to_string(),
+                        name: nome,
+                        username: u.username().unwrap_or_default().to_string(),
+                        phone: u.phone().unwrap_or_default().to_string(),
+                    });
+                }
+                Ok(Err(InvocationError::Dropped(_)))
+                    if tentativa == 0 && !self.encerrado.load(Ordering::Acquire) =>
+                {
+                    let _ = self.recriar_pool();
+                }
+                Ok(Err(e)) => {
+                    ultimo_err = traduzir_erro_tg(&e.to_string());
+                    break;
+                }
+                Err(_) => {
+                    ultimo_err = "Tempo esgotado ao consultar conta no Telegram.".to_string();
+                    break;
+                }
+            }
+        }
+        Err(ultimo_err)
     }
 
     /// Envia codigo de login para o telefone informado.
@@ -813,9 +995,10 @@ impl TelegramStorage {
     /// Retorna erro se o telefone for invalido ou o Telegram rejeitar.
     pub async fn send_code(&self, phone: &str) -> Result<bool, String> {
         let normalizado = normaliza_telefone(phone)?;
+        let cli = self.client_ativo();
         let token = timeout(
             Duration::from_secs(30),
-            self.client.request_login_code(&normalizado, &self.api_hash),
+            cli.request_login_code(&normalizado, &self.api_hash),
         )
         .await
         .map_err(|_| "Tempo esgotado ao solicitar codigo no Telegram.".to_string())?
@@ -837,7 +1020,8 @@ impl TelegramStorage {
         let Some(token) = guard.as_ref() else {
             return Err("Peca o codigo primeiro.".to_string());
         };
-        match self.client.sign_in(token, codigo).await {
+        let cli = self.client_ativo();
+        match cli.sign_in(token, codigo).await {
             Ok(_) => Ok(false),
             Err(SignInError::PasswordRequired(pw_tok)) => {
                 *self.password_token.lock().await = Some(pw_tok);
@@ -866,8 +1050,7 @@ impl TelegramStorage {
         let mut token_opt = self.password_token.lock().await.take();
         if token_opt.is_none() {
             let pwd = self
-                .client
-                .invoke(&tl::functions::account::GetPassword {})
+                .invocar_resiliente(&tl::functions::account::GetPassword {}, 25)
                 .await
                 .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
             token_opt = Some(PasswordToken::new(pwd.into()));
@@ -875,11 +1058,8 @@ impl TelegramStorage {
         let Some(pw_tok) = token_opt else {
             return Err("Falha ao obter parametros 2FA.".to_string());
         };
-        match self
-            .client
-            .check_password(pw_tok, password.as_bytes())
-            .await
-        {
+        let cli = self.client_ativo();
+        match cli.check_password(pw_tok, password.as_bytes()).await {
             Ok(_) => Ok(()),
             Err(SignInError::InvalidPassword(novo_tok)) => {
                 *self.password_token.lock().await = Some(novo_tok);
@@ -903,7 +1083,7 @@ impl TelegramStorage {
         F: FnMut(String, u64) + Send,
     {
         for _ in 0..MAX_CICLOS_QR {
-            if cancelado.load(Ordering::Acquire) {
+            if cancelado.load(Ordering::Acquire) || self.encerrado.load(Ordering::Acquire) {
                 return Ok(ResultadoQr::Cancelado);
             }
             let req = tl::functions::auth::ExportLoginToken {
@@ -911,14 +1091,19 @@ impl TelegramStorage {
                 api_hash: self.api_hash.clone(),
                 except_ids: Vec::new(),
             };
-            let resp = match timeout(Duration::from_secs(25), self.client.invoke(&req)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) if e.is("SESSION_PASSWORD_NEEDED") => {
+            let resp = match self.invocar_resiliente(&req, 25).await {
+                Ok(r) => r,
+                Err(_) if cancelado.load(Ordering::Acquire) || self.encerrado.load(Ordering::Acquire) => {
+                    return Ok(ResultadoQr::Cancelado);
+                }
+                Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
                     self.preparar_token_2fa().await?;
                     return Ok(ResultadoQr::PrecisaSenha);
                 }
-                Ok(Err(e)) => return Err(traduzir_erro_tg(&e.to_string())),
-                Err(_) => return Err("Tempo esgotado ao gerar QR Code no Telegram.".to_string()),
+                Err(InvocationError::Dropped("timeout")) => {
+                    return Err("Tempo esgotado ao gerar QR Code no Telegram.".to_string());
+                }
+                Err(e) => return Err(traduzir_erro_tg(&e.to_string())),
             };
             match self.tratar_login_token(resp).await? {
                 EstadoQrPasso::Concluido => return Ok(ResultadoQr::Logado),
@@ -942,8 +1127,7 @@ impl TelegramStorage {
 
     async fn preparar_token_2fa(&self) -> Result<(), String> {
         let pwd = self
-            .client
-            .invoke(&tl::functions::account::GetPassword {})
+            .invocar_resiliente(&tl::functions::account::GetPassword {}, 25)
             .await
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
         *self.password_token.lock().await = Some(PasswordToken::new(pwd.into()));
@@ -966,10 +1150,10 @@ impl TelegramStorage {
                     .await
                     .map_err(|e| e.to_string())?;
                 let imp = self
-                    .client
-                    .invoke_in_dc(
+                    .invocar_dc_resiliente(
                         mig.dc_id,
                         &tl::functions::auth::ImportLoginToken { token: mig.token },
+                        25,
                     )
                     .await;
                 match imp {
@@ -993,21 +1177,15 @@ impl TelegramStorage {
 
     /// Encerra a sessao no servidor do Telegram.
     pub async fn logout(&self) {
-        let _ = timeout(Duration::from_secs(10), self.client.sign_out()).await;
+        let cli = self.client_ativo();
+        let _ = timeout(Duration::from_secs(10), cli.sign_out()).await;
     }
 
-    /// Fecha todas as conexoes e tarefas de fundo.
+    /// Fecha todas as conexoes e tarefas de fundo de forma definitiva.
     pub fn disconnect(&self) {
-        self.client.disconnect();
-        if let Ok(mut g) = self.runner_task.lock() {
-            if let Some(h) = g.take() {
-                h.abort();
-            }
-        }
-        if let Ok(mut g) = self.updates_task.lock() {
-            if let Some(h) = g.take() {
-                h.abort();
-            }
+        self.encerrado.store(true, Ordering::Release);
+        if let Ok(g) = self.pool.read() {
+            g.encerrar();
         }
     }
 
@@ -1115,13 +1293,12 @@ impl TelegramStorage {
                 access_hash: hash,
             })],
         };
-        timeout(Duration::from_secs(20), self.client.invoke(&req))
-            .await
-            .is_ok_and(|r| r.is_ok())
+        self.invocar_resiliente(&req, 20).await.is_ok()
     }
 
     async fn procurar_canal_principal(&self) -> Result<Option<CanalConfig>, String> {
-        let mut dialogs = self.client.iter_dialogs();
+        let cli = self.client_ativo();
+        let mut dialogs = cli.iter_dialogs();
         for _ in 0..MAX_DIALOGS {
             let Some(d) = dialogs
                 .next()
@@ -1144,7 +1321,8 @@ impl TelegramStorage {
                     access_hash: hash,
                 }),
             };
-            if let Ok(tl::enums::messages::ChatFull::Full(cf)) = self.client.invoke(&full_req).await
+            if let Ok(tl::enums::messages::ChatFull::Full(cf)) =
+                self.invocar_resiliente(&full_req, 20).await
             {
                 if cf.full_chat.about().contains(CHANNEL_MARK) {
                     return Ok(Some(CanalConfig {
@@ -1171,9 +1349,9 @@ impl TelegramStorage {
             address: None,
             ttl_period: None,
         };
-        let upd = timeout(Duration::from_secs(30), self.client.invoke(&req))
+        let upd = self
+            .invocar_resiliente(&req, 30)
             .await
-            .map_err(|_| "Tempo esgotado ao criar canal no Telegram.".to_string())?
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
         extrair_canal_criado(&upd)
             .ok_or_else(|| "Telegram nao retornou o canal criado.".to_string())
@@ -1198,9 +1376,12 @@ impl TelegramStorage {
     pub async fn apagar_canal(&self, chat_ref: &ChatRef) -> Result<(), String> {
         let canal = input_channel_de(chat_ref)?;
         let req = tl::functions::channels::DeleteChannel { channel: canal };
-        match timeout(Duration::from_secs(25), self.client.invoke(&req)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => {
+        match self.invocar_resiliente(&req, 25).await {
+            Ok(_) => Ok(()),
+            Err(InvocationError::Dropped("timeout")) => {
+                Err("Tempo esgotado ao apagar canal no Telegram.".to_string())
+            }
+            Err(e) => {
                 let txt = e.to_string();
                 if txt.contains("CHANNEL_INVALID") || txt.contains("CHANNEL_PRIVATE") {
                     Ok(())
@@ -1208,7 +1389,6 @@ impl TelegramStorage {
                     Err(traduzir_erro_tg(&txt))
                 }
             }
-            Err(_) => Err("Tempo esgotado ao apagar canal no Telegram.".to_string()),
         }
     }
 
@@ -1222,9 +1402,9 @@ impl TelegramStorage {
             channel: canal,
             title: titulo.chars().take(128).collect(),
         };
-        let _ = timeout(Duration::from_secs(20), self.client.invoke(&req))
+        let _ = self
+            .invocar_resiliente(&req, 20)
             .await
-            .map_err(|_| "Tempo esgotado ao renomear canal.".to_string())?
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
         Ok(())
     }
@@ -1235,26 +1415,25 @@ impl TelegramStorage {
             return false;
         };
         let req = tl::functions::channels::GetChannels { id: vec![canal] };
-        match timeout(Duration::from_secs(20), self.client.invoke(&req)).await {
-            Ok(Ok(tl::enums::messages::Chats::Chats(c))) => {
+        match self.invocar_resiliente(&req, 20).await {
+            Ok(tl::enums::messages::Chats::Chats(c)) => {
                 matches!(
                     c.chats.first(),
                     Some(tl::enums::Chat::Channel(ch)) if !ch.left
                 )
             }
-            Ok(Ok(tl::enums::messages::Chats::Slice(c))) => {
+            Ok(tl::enums::messages::Chats::Slice(c)) => {
                 matches!(
                     c.chats.first(),
                     Some(tl::enums::Chat::Channel(ch)) if !ch.left
                 )
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 let txt = e.to_string();
                 !(txt.contains("CHANNEL_INVALID")
                     || txt.contains("CHANNEL_PRIVATE")
                     || txt.contains("CHANNEL_PUBLIC_GROUP_NA"))
             }
-            Err(_) => true,
         }
     }
 
@@ -1265,7 +1444,8 @@ impl TelegramStorage {
     pub async fn meus_canais(&self) -> Result<Vec<CanalPrivadoTg>, String> {
         let principal_id = self.canal_principal().map(|c| c.id);
         let mut lista = Vec::new();
-        let mut dialogs = self.client.iter_dialogs();
+        let cli = self.client_ativo();
+        let mut dialogs = cli.iter_dialogs();
         for _ in 0..MAX_DIALOGS {
             let Some(d) = dialogs
                 .next()
@@ -1320,7 +1500,8 @@ impl TelegramStorage {
             },
             sync: FlagsSync::default(),
         }];
-        let mut dialogs = self.client.iter_dialogs();
+        let cli = self.client_ativo();
+        let mut dialogs = cli.iter_dialogs();
         for _ in 0..MAX_DIALOGS {
             let Some(d) = dialogs
                 .next()
@@ -1363,9 +1544,9 @@ impl TelegramStorage {
                 channel: canal.clone(),
                 id: lote.to_vec(),
             };
-            let _ = timeout(Duration::from_secs(25), self.client.invoke(&req))
+            let _ = self
+                .invocar_resiliente(&req, 25)
                 .await
-                .map_err(|_| "Tempo esgotado ao apagar mensagens.".to_string())?
                 .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
             if let Ok(mut cache) = self.loc_cache.lock() {
                 for id in lote {
@@ -1392,9 +1573,10 @@ impl TelegramStorage {
             .iter()
             .map(|&x| i32::try_from(x).map_err(|_| format!("msgId fora do limite i32: {x}")))
             .collect::<Result<Vec<_>, _>>()?;
+        let cli = self.client_ativo();
         let msgs = timeout(
             Duration::from_secs(30),
-            self.client.forward_messages(to_peer, &ids_i32, from_peer),
+            cli.forward_messages(to_peer, &ids_i32, from_peer),
         )
         .await
         .map_err(|_| "Tempo esgotado ao encaminhar mensagens.".to_string())?
@@ -1416,9 +1598,10 @@ impl TelegramStorage {
     ) -> Result<Vec<bool>, String> {
         let peer = self.peer_ref_de(Some(chat_ref))?;
         let ids_i32: Vec<i32> = ids.iter().map(|&x| i32::try_from(x).unwrap_or(0)).collect();
+        let cli = self.client_ativo();
         let msgs = timeout(
             Duration::from_secs(25),
-            self.client.get_messages_by_id(peer, &ids_i32),
+            cli.get_messages_by_id(peer, &ids_i32),
         )
         .await
         .map_err(|_| "Tempo esgotado ao conferir mensagens.".to_string())?
@@ -1439,7 +1622,8 @@ impl TelegramStorage {
         min_id: i64,
     ) -> Result<Vec<MensagemMidia>, String> {
         let peer = self.peer_ref_de(Some(chat_ref))?;
-        let mut iter = self.client.iter_messages(peer);
+        let cli = self.client_ativo();
+        let mut iter = cli.iter_messages(peer);
         let mut saida = Vec::new();
         for _ in 0..MAX_MENSAGENS_VARREDURA {
             let Some(msg) = iter
@@ -1482,8 +1666,9 @@ impl TelegramStorage {
         ];
         let mut vistos = HashSet::new();
         let mut saida = Vec::new();
+        let cli = self.client_ativo();
         for filtro in filtros {
-            let mut iter = self.client.search_messages(peer).filter(filtro);
+            let mut iter = cli.search_messages(peer).filter(filtro);
             for _ in 0..MAX_MENSAGENS_VARREDURA {
                 let Some(msg) = iter
                     .next()
@@ -1512,7 +1697,8 @@ impl TelegramStorage {
         Ok(saida)
     }
 
-    /// Le um intervalo de bytes `[start, end]` inclusivo de uma `Parte`, usando cache e AES-256-CTR.
+    /// Le um intervalo de bytes `[start, end]` inclusivo de uma `Parte`, usando cache,
+    /// decifragem AES-256-CTR no lugar e paralelismo de ate 4 blocos em leituras grandes.
     ///
     /// # Errors
     /// Retorna erro se faltar senha de criptografia, mensagem nao existir ou download falhar.
@@ -1522,37 +1708,60 @@ impl TelegramStorage {
         }
         let chave = self.chave_para_parte(part)?;
         let primeiro = (start / CHUNK_DOWNLOAD) * CHUNK_DOWNLOAD;
+        let mut offsets = Vec::new();
+        let mut off = primeiro;
+        while off <= end {
+            if offsets.len() >= 8192 {
+                return Err("Leitura excedeu teto maximo de blocos por requisicao.".to_string());
+            }
+            offsets.push(off);
+            off = off.saturating_add(CHUNK_DOWNLOAD);
+        }
         let len_esperado = usize::try_from(end - start + 1)
             .map_err(|_| "Intervalo de leitura muito grande.".to_string())?;
         let mut saida = Vec::with_capacity(len_esperado);
-        let mut offset = primeiro;
-        let mut blocos_lidos = 0usize;
-        while offset <= end {
-            blocos_lidos += 1;
-            if blocos_lidos > 8192 {
-                return Err("Leitura excedeu teto maximo de blocos por requisicao.".to_string());
+        for lote in offsets.chunks(DOWN_PARALELO) {
+            let blocos = self.ler_lote_blocos(part, lote).await?;
+            for (offset, mut bruto) in blocos {
+                if bruto.is_empty() {
+                    return Ok(saida);
+                }
+                if let (Some(iv), Some(k)) = (&part.cx, chave) {
+                    aplicar_ctr_em_lugar(&k, iv, offset, &mut bruto)?;
+                }
+                let s = usize::try_from(start.saturating_sub(offset)).unwrap_or(0);
+                let e_inc = usize::try_from((end - offset) + 1)
+                    .unwrap_or(bruto.len())
+                    .min(bruto.len());
+                if s < e_inc {
+                    saida.extend_from_slice(&bruto[s..e_inc]);
+                }
+                if (bruto.len() as u64) < CHUNK_DOWNLOAD {
+                    return Ok(saida);
+                }
             }
-            let bruto = self.ler_bloco_com_cache(part, offset).await?;
-            if bruto.is_empty() {
-                break;
-            }
-            let claro = match (&part.cx, chave) {
-                (Some(iv), Some(k)) => aplicar_ctr(&k, iv, offset, &bruto)?,
-                _ => bruto,
-            };
-            let s = usize::try_from(start.saturating_sub(offset)).unwrap_or(0);
-            let e_inc = usize::try_from((end - offset) + 1)
-                .unwrap_or(claro.len())
-                .min(claro.len());
-            if s < e_inc {
-                saida.extend_from_slice(&claro[s..e_inc]);
-            }
-            if (claro.len() as u64) < CHUNK_DOWNLOAD {
-                break;
-            }
-            offset = offset.saturating_add(CHUNK_DOWNLOAD);
         }
         Ok(saida)
+    }
+
+    async fn ler_lote_blocos(
+        &self,
+        part: &Parte,
+        offsets: &[u64],
+    ) -> Result<Vec<(u64, Vec<u8>)>, String> {
+        if offsets.len() == 1 {
+            let o = offsets[0];
+            let b = self.ler_bloco_com_cache(part, o).await?;
+            return Ok(vec![(o, b)]);
+        }
+        let mut resultados = Vec::with_capacity(offsets.len());
+        let futs = offsets
+            .iter()
+            .map(|&o| async move { Ok::<_, String>((o, self.ler_bloco_com_cache(part, o).await?)) });
+        for item in futures_util::future::try_join_all(futs).await? {
+            resultados.push(item);
+        }
+        Ok(resultados)
     }
 
     fn chave_para_parte(&self, part: &Parte) -> Result<Option<[u8; 32]>, String> {
@@ -1601,41 +1810,31 @@ impl TelegramStorage {
                 offset: offset_i64,
                 limit,
             };
-            let res = timeout(
-                Duration::from_secs(TIMEOUT_RPC_SEG),
-                self.client.invoke_in_dc(dc, &req),
-            )
-            .await;
-            match res {
-                Ok(Ok(tl::enums::upload::File::File(f))) => return Ok(f.bytes),
-                Ok(Ok(tl::enums::upload::File::CdnRedirect(_))) => {
+            match self.invocar_dc_resiliente(dc, &req, TIMEOUT_RPC_SEG).await {
+                Ok(tl::enums::upload::File::File(f)) => return Ok(f.bytes),
+                Ok(tl::enums::upload::File::CdnRedirect(_)) => {
                     return Err(
                         "Redirecionamento CDN nao suportado para leitura direta.".to_string()
                     );
                 }
-                Ok(Err(InvocationError::Rpc(rpc))) if rpc.name.starts_with("FILE_REFERENCE") => {
+                Err(InvocationError::Rpc(rpc)) if rpc.name.starts_with("FILE_REFERENCE") => {
                     forcar_refresh = true;
                 }
-                Ok(Err(InvocationError::Rpc(rpc))) if rpc.code == 303 => {
+                Err(InvocationError::Rpc(rpc)) if rpc.code == 303 => {
                     if let Some(novo_dc) = rpc.value.and_then(|v| i32::try_from(v).ok()) {
                         self.copiar_auth_dc(novo_dc).await?;
                         dc_override = Some(novo_dc);
                     }
                 }
-                Ok(Err(InvocationError::Rpc(rpc))) if rpc.code == 420 => {
+                Err(InvocationError::Rpc(rpc)) if rpc.code == 420 => {
                     let espera = u64::from(rpc.value.unwrap_or(2)).min(30);
                     tokio::time::sleep(Duration::from_secs(espera)).await;
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     if tentativa + 1 >= MAX_TENTATIVAS_REDE {
                         return Err(traduzir_erro_tg(&e.to_string()));
                     }
                     tokio::time::sleep(Duration::from_millis(500 * (tentativa as u64 + 1))).await;
-                }
-                Err(_) => {
-                    if tentativa + 1 >= MAX_TENTATIVAS_REDE {
-                        return Err("Tempo esgotado ao baixar trecho do Telegram.".to_string());
-                    }
                 }
             }
         }
@@ -1648,18 +1847,17 @@ impl TelegramStorage {
             return Ok(());
         }
         let tl::enums::auth::ExportedAuthorization::Authorization(exp) = self
-            .client
-            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: target_dc })
+            .invocar_resiliente(&tl::functions::auth::ExportAuthorization { dc_id: target_dc }, 25)
             .await
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
         let _ = self
-            .client
-            .invoke_in_dc(
+            .invocar_dc_resiliente(
                 target_dc,
                 &tl::functions::auth::ImportAuthorization {
                     id: exp.id,
                     bytes: exp.bytes,
                 },
+                25,
             )
             .await
             .map_err(|e| traduzir_erro_tg(&e.to_string()))?;
@@ -1684,9 +1882,10 @@ impl TelegramStorage {
         let peer = self.peer_ref_de(part.chat.as_ref())?;
         let msg_id =
             i32::try_from(part.msg_id).map_err(|_| format!("msg_id invalido: {}", part.msg_id))?;
+        let cli = self.client_ativo();
         let msgs = timeout(
             Duration::from_secs(25),
-            self.client.get_messages_by_id(peer, &[msg_id]),
+            cli.get_messages_by_id(peer, &[msg_id]),
         )
         .await
         .map_err(|_| "Tempo esgotado ao consultar mensagem no Telegram.".to_string())?
@@ -1707,6 +1906,116 @@ impl TelegramStorage {
         Ok(loc)
     }
 
+    /// Obtem miniatura leve (ou imagem pequena em cache) para exibicao na lista expandida de pastas.
+    /// Usa semaforo de 4 permissoes para nunca saturar a conexao em pastas com milhares de arquivos.
+    ///
+    /// # Errors
+    /// Retorna erro apenas em falhas graves de acesso; imagens grandes demais retornam `Ok(None)`.
+    pub async fn obter_miniatura(
+        &self,
+        part: &Parte,
+        nome: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        let Some(mime) = mime_imagem_ext(nome) else {
+            return Ok(None);
+        };
+        let chave = format!("th:{}", chave_previa(part));
+        if let Some(hit) = self.ler_cache_thumb(&chave, part.cx.is_some()) {
+            return Ok(Some(hit));
+        }
+        let Ok(_permit) = Arc::clone(&self.thumb_sem).acquire_owned().await else {
+            return Ok(None);
+        };
+        if let Some(hit) = self.ler_cache_thumb(&chave, part.cx.is_some()) {
+            return Ok(Some(hit));
+        }
+        if part.cx.is_none() {
+            if let Ok(loc) = self.resolver_localizacao(part, false).await {
+                if let Some(tloc) = loc.thumb_location {
+                    if let Ok(bytes) = self.baixar_thumb_nativa(loc.dc_id, tloc).await {
+                        if !bytes.is_empty() {
+                            let res = ("image/jpeg".to_string(), bytes);
+                            self.gravar_cache_thumb(&chave, &res, false);
+                            return Ok(Some(res));
+                        }
+                    }
+                }
+            }
+        }
+        if part.size == 0 || part.size > MAX_THUMB_BYTES_DIRETO {
+            return Ok(None);
+        }
+        let bytes = self.read_range(part, 0, part.size - 1).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let res = (mime.to_string(), bytes);
+        self.gravar_cache_thumb(&chave, &res, part.cx.is_some());
+        Ok(Some(res))
+    }
+
+    async fn baixar_thumb_nativa(
+        &self,
+        dc_id: i32,
+        location: tl::enums::InputFileLocation,
+    ) -> Result<Vec<u8>, String> {
+        let req = tl::functions::upload::GetFile {
+            precise: false,
+            cdn_supported: false,
+            location,
+            offset: 0,
+            limit: 512 * 1024,
+        };
+        match self.invocar_dc_resiliente(dc_id, &req, 20).await {
+            Ok(tl::enums::upload::File::File(f)) => Ok(f.bytes),
+            _ => Err("Miniatura nativa indisponivel.".to_string()),
+        }
+    }
+
+    fn ler_cache_thumb(&self, chave: &str, cifrado: bool) -> Option<(String, Vec<u8>)> {
+        if let Ok(m) = self.thumb_mem.lock() {
+            if let Some(hit) = m.get(chave) {
+                return Some(hit.clone());
+            }
+        }
+        if cifrado {
+            return None;
+        }
+        let dir = self.thumb_dir.read().ok().and_then(|g| g.clone())?;
+        let arq = dir.join(nome_arquivo_thumb(chave));
+        let raw = std::fs::read(&arq).ok()?;
+        let sep = raw.iter().position(|&b| b == 0)?;
+        let mime = String::from_utf8(raw[..sep].to_vec()).ok()?;
+        Some((mime, raw[sep + 1..].to_vec()))
+    }
+
+    fn gravar_cache_thumb(&self, chave: &str, item: &(String, Vec<u8>), cifrado: bool) {
+        if let Ok(mut m) = self.thumb_mem.lock() {
+            if m.len() >= MAX_THUMB_MEM_ITENS {
+                m.clear();
+            }
+            m.insert(chave.to_string(), item.clone());
+        }
+        if cifrado {
+            return;
+        }
+        let Some(dir) = self.thumb_dir.read().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let mut payload = Vec::with_capacity(item.0.len() + 1 + item.1.len());
+        payload.extend_from_slice(item.0.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&item.1);
+        let nome = nome_arquivo_thumb(chave);
+        let tmp = dir.join(format!("{nome}.tmp"));
+        if std::fs::write(&tmp, &payload).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join(nome));
+        }
+    }
+
     /// Salva backup do indice no canal principal e fixa a mensagem.
     ///
     /// # Errors
@@ -1715,7 +2024,7 @@ impl TelegramStorage {
         let bytes = serde_json::to_vec(json)
             .map_err(|e| format!("Falha ao serializar backup do indice: {e}"))?;
         let mut envio = EnvioTelegram::novo(
-            self.client.clone(),
+            self.client_ativo(),
             self.input_peer_de(None)?,
             INDEX_FILE_NAME.to_string(),
             Some(bytes.len() as u64),
@@ -1730,14 +2039,16 @@ impl TelegramStorage {
         if let Ok(id_i32) = i32::try_from(res.msg_id) {
             if let Ok(peer) = self.input_peer_de(None) {
                 let _ = self
-                    .client
-                    .invoke(&tl::functions::messages::UpdatePinnedMessage {
-                        silent: true,
-                        unpin: false,
-                        pm_oneside: false,
-                        peer,
-                        id: id_i32,
-                    })
+                    .invocar_resiliente(
+                        &tl::functions::messages::UpdatePinnedMessage {
+                            silent: true,
+                            unpin: false,
+                            pm_oneside: false,
+                            peer,
+                            id: id_i32,
+                        },
+                        15,
+                    )
                     .await;
             }
         }
@@ -1753,7 +2064,8 @@ impl TelegramStorage {
         conhecido: Option<i64>,
     ) -> Result<Option<IndiceRemoto>, String> {
         let peer = self.peer_ref_de(None)?;
-        let mut iter = self.client.search_messages(peer).query(INDEX_FILE_NAME);
+        let cli = self.client_ativo();
+        let mut iter = cli.search_messages(peer).query(INDEX_FILE_NAME);
         let mut melhor: Option<(i64, u64)> = None;
         for _ in 0..30 {
             let Some(msg) = iter
@@ -2166,6 +2478,40 @@ fn maior_foto(sizes: &[tl::enums::PhotoSize]) -> (String, u64) {
     (melhor_tipo, melhor_tam)
 }
 
+fn mime_imagem_ext(nome: &str) -> Option<&'static str> {
+    let ext = nome.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn nome_arquivo_thumb(chave: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(chave.as_bytes());
+    format!("{}.th", hex::encode(h.finalize()))
+}
+
+fn escolher_thumb_compacta(sizes: &[tl::enums::PhotoSize]) -> Option<String> {
+    for preferida in ["m", "s", "x", "i"] {
+        for sz in sizes {
+            let tipo = match sz {
+                tl::enums::PhotoSize::Size(s) => Some(s.r#type.as_str()),
+                tl::enums::PhotoSize::Progressive(p) => Some(p.r#type.as_str()),
+                _ => None,
+            };
+            if tipo == Some(preferida) {
+                return Some(preferida.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn extrair_localizacao_msg(
     msg: &grammers_client::message::Message,
     thumb_opt: Option<&str>,
@@ -2181,6 +2527,20 @@ fn extrair_localizacao_msg(
             let Some(tl::enums::Document::Document(doc)) = &m.document else {
                 return Err("Documento vazio na mensagem.".to_string());
             };
+            let thumb_location = doc
+                .thumbs
+                .as_deref()
+                .and_then(escolher_thumb_compacta)
+                .map(|thumb_size| {
+                    tl::enums::InputFileLocation::InputDocumentFileLocation(
+                        tl::types::InputDocumentFileLocation {
+                            id: doc.id,
+                            access_hash: doc.access_hash,
+                            file_reference: doc.file_reference.clone(),
+                            thumb_size,
+                        },
+                    )
+                });
             Ok(LocalizacaoCache {
                 dc_id: doc.dc_id,
                 location: tl::enums::InputFileLocation::InputDocumentFileLocation(
@@ -2191,6 +2551,7 @@ fn extrair_localizacao_msg(
                         thumb_size: String::new(),
                     },
                 ),
+                thumb_location,
                 atualizado_em: Instant::now(),
             })
         }
@@ -2202,6 +2563,16 @@ fn extrair_localizacao_msg(
                 Some(t) if !t.is_empty() => t.to_string(),
                 _ => maior_foto(&ph.sizes).0,
             };
+            let thumb_location = escolher_thumb_compacta(&ph.sizes).map(|thumb_size| {
+                tl::enums::InputFileLocation::InputPhotoFileLocation(
+                    tl::types::InputPhotoFileLocation {
+                        id: ph.id,
+                        access_hash: ph.access_hash,
+                        file_reference: ph.file_reference.clone(),
+                        thumb_size,
+                    },
+                )
+            });
             Ok(LocalizacaoCache {
                 dc_id: ph.dc_id,
                 location: tl::enums::InputFileLocation::InputPhotoFileLocation(
@@ -2212,6 +2583,7 @@ fn extrair_localizacao_msg(
                         thumb_size: thumb,
                     },
                 ),
+                thumb_location,
                 atualizado_em: Instant::now(),
             })
         }
@@ -2391,10 +2763,10 @@ impl EnvioTelegram {
         if dados.is_empty() {
             return Ok(self.recebido);
         }
+        let ini = self.pendente.len();
+        self.pendente.extend_from_slice(dados);
         if let Some(ref mut c) = self.cif {
-            self.pendente.extend_from_slice(&c.cifrar(dados));
-        } else {
-            self.pendente.extend_from_slice(dados);
+            c.cifrar_em_lugar(&mut self.pendente[ini..]);
         }
         self.recebido = self.recebido.saturating_add(dados.len() as u64);
         if self.grande.is_none() && self.recebido > UP_GRANDE {
@@ -2864,7 +3236,7 @@ impl StorageBackend {
             Self::Telegram(tg) => {
                 let peer = tg.input_peer_de(chat_ref.as_ref())?;
                 Ok(EnvioFluxo::Telegram(EnvioTelegram::novo(
-                    tg.client.clone(),
+                    tg.client_ativo(),
                     peer,
                     nome,
                     tamanho,
@@ -3267,6 +3639,32 @@ impl StorageBackend {
             tg.limpar_previas();
         }
     }
+
+    /// Obtem miniatura de imagem em base64 data URL (ou `None` para nao-imagens / arquivos grandes).
+    ///
+    /// # Errors
+    /// Retorna erro se a leitura do storage falhar.
+    pub async fn obter_miniatura_data_url(
+        &self,
+        part: &Parte,
+        nome: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(mime_padrao) = mime_imagem_ext(nome) else {
+            return Ok(None);
+        };
+        let bytes_opt = match self {
+            Self::Telegram(tg) => tg.obter_miniatura(part, nome).await?,
+            Self::Memoria(_) => {
+                if part.size == 0 || part.size > MAX_THUMB_BYTES_DIRETO {
+                    None
+                } else {
+                    let b = self.read_range(part, 0, part.size - 1).await?;
+                    (!b.is_empty()).then(|| (mime_padrao.to_string(), b))
+                }
+            }
+        };
+        Ok(bytes_opt.map(|(mime, bytes)| format!("data:{mime};base64,{}", B64.encode(bytes))))
+    }
 }
 
 fn varrer_memoria(mem: &MemoriaStorage, chat_ref: &ChatRef, min_id: i64) -> Vec<MensagemMidia> {
@@ -3366,6 +3764,29 @@ mod tests {
         // Sem chave deve falhar claramente.
         backend.definir_chave_cifra(None);
         assert!(backend.read_range(&parte, 0, 5).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_mtproto_permanece_vivo_e_se_recupera_atomicamente() -> Result<(), String> {
+        let tg = TelegramStorage::iniciar(
+            123_456,
+            "0123456789abcdef0123456789abcdef".to_string(),
+            None,
+            None,
+            0,
+        )?;
+        assert!(tg.pool_ativo());
+
+        // Simula queda/termino inesperado do SenderPoolRunner: recriacao atomica mantem o cliente funcional.
+        let _novo = tg.recriar_pool()?;
+        tokio::task::yield_now().await;
+        assert!(tg.pool_ativo());
+
+        // Shutdown definitivo encerra o runner sem recriar.
+        tg.disconnect();
+        assert!(!tg.pool_ativo());
+        assert!(tg.recriar_pool().is_err());
         Ok(())
     }
 }

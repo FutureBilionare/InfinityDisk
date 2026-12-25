@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "InfinityDisk",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "identifier": "app.infinitydisk",
   "build": {
     "frontendDist": "../renderer"
@@ -28,16 +28,25 @@
     "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
+      "icons/128x128.png",
+      "icons/32x32.png",
+      "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "nsis-hooks.nsh",
+        "installMode": "currentUser"
+      }
+    }
   },
   "plugins": {
     "updater": {
       "endpoints": [
         "https://github.com/FutureBilionare/InfinityDisk/releases/latest/download/latest.json"
       ],
-      "pubkey": ""
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkwOTA2Qzg2NEQwNjM1RjYKUldUMk5RWk5obXlRa0liWEFKVmZuSTIyOThjbDM0YldlOGRsc1NYRzlIRndCVHB6cjl6dGhhaHMK"
     }
   }
 }

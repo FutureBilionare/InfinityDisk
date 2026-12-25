@@ -51,12 +51,17 @@ impl CifradorFluxo {
         &self.iv_b64
     }
 
-    /// Cifra um bloco de bytes no fluxo atual.
+    /// Cifra um bloco de bytes no fluxo atual (retornando novo buffer).
     #[must_use]
     pub fn cifrar(&mut self, dados: &[u8]) -> Vec<u8> {
         let mut saida = dados.to_vec();
         self.cipher.apply_keystream(&mut saida);
         saida
+    }
+
+    /// Cifra bytes no lugar (zero alocacoes extras em hot paths de upload).
+    pub fn cifrar_em_lugar(&mut self, dados: &mut [u8]) {
+        self.cipher.apply_keystream(dados);
     }
 }
 
@@ -180,16 +185,16 @@ fn contador(iv: &[u8; TAM_IV_CTR], offset: u64) -> [u8; TAM_IV_CTR] {
     base.wrapping_add(blocos).to_be_bytes()
 }
 
-/// Cifra ou decifra (operacao simetrica em CTR) um trecho que inicia em `offset`.
+/// Cifra ou decifra (operacao simetrica em CTR) um trecho no lugar, sem alocar outro `Vec`.
 ///
 /// # Errors
 /// Retorna erro se o IV base64 nao decodificar para exatamente 16 bytes.
-pub fn aplicar_ctr(
+pub fn aplicar_ctr_em_lugar(
     chave: &[u8; TAM_CHAVE],
     iv_b64: &str,
     offset: u64,
-    dados: &[u8],
-) -> Result<Vec<u8>, String> {
+    dados: &mut [u8],
+) -> Result<(), String> {
     let iv_vec = B64
         .decode(iv_b64)
         .map_err(|e| format!("IV de criptografia invalido: {e}"))?;
@@ -205,8 +210,22 @@ pub fn aplicar_ctr(
         let mut descarte = [0u8; 16];
         cipher.apply_keystream(&mut descarte[..pular]);
     }
+    cipher.apply_keystream(dados);
+    Ok(())
+}
+
+/// Cifra ou decifra (operacao simetrica em CTR) um trecho que inicia em `offset`.
+///
+/// # Errors
+/// Retorna erro se o IV base64 nao decodificar para exatamente 16 bytes.
+pub fn aplicar_ctr(
+    chave: &[u8; TAM_CHAVE],
+    iv_b64: &str,
+    offset: u64,
+    dados: &[u8],
+) -> Result<Vec<u8>, String> {
     let mut saida = dados.to_vec();
-    cipher.apply_keystream(&mut saida);
+    aplicar_ctr_em_lugar(chave, iv_b64, offset, &mut saida)?;
     Ok(saida)
 }
 

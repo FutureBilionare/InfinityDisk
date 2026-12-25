@@ -278,6 +278,18 @@ $('btCifraTrocar').onclick = async () => {
 };
 $('btBackup').onclick = async () => { if (await chamar($('btBackup'), 'backup')) toast('Índice salvo no canal.'); };
 $('btDados').onclick = () => api.abrirDados();
+if ($('btVerificarUpdate') && api.verificarAtualizacao) {
+  $('btVerificarUpdate').onclick = async () => {
+    const info = await chamar($('btVerificarUpdate'), 'verificarAtualizacao');
+    if (!info) return;
+    if (info.disponivel && info.versaoNova) {
+      if (api.mostrarBannerAtualizacao) api.mostrarBannerAtualizacao(info);
+      toast(`Nova versão v${info.versaoNova} disponível!`);
+    } else {
+      toast(`Você já está na versão mais recente (v${info.versaoAtual}).`);
+    }
+  };
+}
 $('btLimparPrevias').onclick = async () => { if (await chamar($('btLimparPrevias'), 'limparPrevias')) toast('Cache de carregamento limpo.'); };
 $('btSair').onclick = async () => {
   if (!confirm('Sair da conta? A unidade será desmontada. Os arquivos continuam no canal do Telegram.')) return;
@@ -323,7 +335,131 @@ const pastasAbertas = new Set();
 const pastasConfirm = new Set();
 const pastaArqsCache = new Map();
 const pastaSel = new Map();
+const pastaLimite = new Map();
+const PAGINA_PASTA = 60;
+const OCULTAS_KEY = 'infinitydisk-mostrar-ocultas';
+const VIEW_KEY = 'infinitydisk-pasta-view';
+let mostrarPastasOcultas = false;
+let pastaModoVisual = 'lista';
+try { mostrarPastasOcultas = localStorage.getItem(OCULTAS_KEY) === '1'; } catch {}
+try { if (localStorage.getItem(VIEW_KEY) === 'grade') pastaModoVisual = 'grade'; } catch {}
+
+if ($('optMostrarOcultas')) {
+  $('optMostrarOcultas').checked = mostrarPastasOcultas;
+  $('optMostrarOcultas').addEventListener('change', () => {
+    mostrarPastasOcultas = $('optMostrarOcultas').checked;
+    try { localStorage.setItem(OCULTAS_KEY, mostrarPastasOcultas ? '1' : '0'); } catch {}
+    pastasAssin = '';
+    if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+  });
+}
+
 const FOLDER_SVG = '<svg class="pasta-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+const RE_IMG = /\.(jpe?g|png|webp|gif|bmp)$/i;
+const RE_VID = /\.(mp4|mkv|mov|avi|wmv|webm|m4v|3gp|flv)$/i;
+const RE_AUD = /\.(mp3|wav|flac|aac|ogg|opus|m4a|wma)$/i;
+const RE_PDF = /\.pdf$/i;
+const RE_ZIP = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$/i;
+const RE_DOC = /\.(docx?|xlsx?|pptx?|txt|md|json|csv|rtf|odt|epub|html?|xml)$/i;
+
+function iconeCategoriaSvg(nome) {
+  if (RE_IMG.test(nome)) return '<svg class="pasta-tipo-ico img" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>';
+  if (RE_VID.test(nome)) return '<svg class="pasta-tipo-ico vid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m10 9 5 3-5 3V9Z" fill="currentColor"/></svg>';
+  if (RE_AUD.test(nome)) return '<svg class="pasta-tipo-ico aud" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+  if (RE_PDF.test(nome)) return '<svg class="pasta-tipo-ico pdf" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>';
+  if (RE_ZIP.test(nome)) return '<svg class="pasta-tipo-ico zip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M1 4h22v4H1z"/><path d="M10 12h4"/></svg>';
+  if (RE_DOC.test(nome)) return '<svg class="pasta-tipo-ico doc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h8M8 9h2"/></svg>';
+  return '<svg class="pasta-tipo-ico gen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>';
+}
+
+// ---------- Fila lazy e cache de miniaturas reais (concorrencia <= 4) ----------
+const thumbCache = new Map();
+const thumbFila = [];
+let thumbAtivas = 0;
+const MAX_THUMB_CONC = 4;
+
+function aplicarThumbNoBox(box, dataUrl) {
+  if (!box || !box.isConnected) return;
+  box.classList.remove('carregando');
+  if (!dataUrl) return;
+  const img = document.createElement('img');
+  img.className = 'pasta-thumb-img';
+  img.loading = 'lazy';
+  img.alt = '';
+  img.src = dataUrl;
+  box.innerHTML = '';
+  box.appendChild(img);
+}
+
+function drenarFilaThumbs() {
+  while (thumbAtivas < MAX_THUMB_CONC && thumbFila.length > 0) {
+    const job = thumbFila.shift();
+    if (!job.box.isConnected) continue;
+    if (thumbCache.has(job.path)) {
+      aplicarThumbNoBox(job.box, thumbCache.get(job.path));
+      continue;
+    }
+    thumbAtivas += 1;
+    api.obterMiniatura(job.path).then((r) => {
+      const url = r && r.ok && typeof r.data === 'string' ? r.data : null;
+      if (thumbCache.size >= 400) thumbCache.clear();
+      thumbCache.set(job.path, url);
+      aplicarThumbNoBox(job.box, url);
+    }).catch(() => {
+      if (job.box.isConnected) job.box.classList.remove('carregando');
+    }).finally(() => {
+      thumbAtivas -= 1;
+      drenarFilaThumbs();
+    });
+  }
+}
+
+const thumbObserver = typeof IntersectionObserver !== 'undefined'
+  ? new IntersectionObserver((entries) => {
+    for (const ent of entries) {
+      if (!ent.isIntersecting) continue;
+      const box = ent.target;
+      thumbObserver.unobserve(box);
+      const path = box.dataset.thumbPath;
+      if (!path) continue;
+      if (thumbCache.has(path)) {
+        aplicarThumbNoBox(box, thumbCache.get(path));
+      } else {
+        thumbFila.push({ path, box });
+        drenarFilaThumbs();
+      }
+    }
+  }, { rootMargin: '120px' })
+  : null;
+
+function criarPreviewThumb(arq) {
+  const box = document.createElement('div');
+  box.className = 'pasta-thumb-box';
+  box.innerHTML = iconeCategoriaSvg(arq.nome);
+  if (RE_IMG.test(arq.nome) && api.obterMiniatura) {
+    if (thumbCache.has(arq.path)) {
+      aplicarThumbNoBox(box, thumbCache.get(arq.path));
+    } else {
+      box.classList.add('carregando');
+      box.dataset.thumbPath = arq.path;
+      if (thumbObserver) thumbObserver.observe(box);
+      else { thumbFila.push({ path: arq.path, box }); drenarFilaThumbs(); }
+    }
+  }
+  return box;
+}
+
+function fmtDataCurta(ms) {
+  if (!ms) return '';
+  try { return new Date(ms).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit' }); }
+  catch { return ''; }
+}
+
+function ehPastaOculta(p) {
+  if (typeof p.oculta === 'boolean') return p.oculta;
+  const nome = (p.path || '').replace(/^\/+/, '');
+  return nome.startsWith('.') || /^\$recycle\.bin$|^system volume information$|^lost\+found$/i.test(nome);
+}
 
 function selSet(chave) {
   if (typeof chave !== 'string' || !chave) throw new Error('Chave de pasta ausente');
@@ -341,6 +477,7 @@ async function recarregarArquivosPasta(chave) {
   const r = await chamar(null, 'listarArquivosPasta', chave);
   if (!Array.isArray(r)) return;
   pastaArqsCache.set(chave, r);
+  if (!pastaLimite.has(chave)) pastaLimite.set(chave, PAGINA_PASTA);
   const validos = new Set(r.map((a) => a.path));
   const sel = selSet(chave);
   for (const p of [...sel]) {
@@ -350,26 +487,69 @@ async function recarregarArquivosPasta(chave) {
   if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
 }
 
-function criarBarraBulk(chave, arqs, sel) {
+function atualizarCabecalhoBulk(bar, arqs, sel) {
+  const txt = bar.querySelector('.pasta-sel-txt');
+  const chk = bar.querySelector('.pasta-sel-all input');
+  const btBulk = bar.querySelector('.bt-bulk-del');
+  if (txt) txt.textContent = sel.size > 0 ? `${sel.size} selecionado(s)` : 'Selecionar todos';
+  if (chk) chk.checked = arqs.length > 0 && sel.size === arqs.length;
+  if (btBulk) {
+    btBulk.textContent = sel.size > 0 ? `Apagar selecionados (${sel.size})` : 'Apagar selecionados';
+    btBulk.disabled = sel.size === 0;
+  }
+}
+
+function criarBarraBulk(chave, arqs, sel, box) {
   if (!chave || !Array.isArray(arqs)) throw new Error('Dados da pasta invalidos');
   if (!(sel instanceof Set)) throw new Error('Selecao invalida');
   const bar = document.createElement('div');
   bar.className = 'pasta-bulk-bar';
+
   const lbl = document.createElement('label');
   lbl.className = 'pasta-sel-all';
   const chkAll = document.createElement('input');
   chkAll.type = 'checkbox';
   chkAll.checked = arqs.length > 0 && sel.size === arqs.length;
+  const txt = document.createElement('span');
+  txt.className = 'pasta-sel-txt';
+  txt.textContent = sel.size > 0 ? `${sel.size} selecionado(s)` : 'Selecionar todos';
   chkAll.onchange = () => {
     if (!arqs.length) return;
     sel.clear();
     if (chkAll.checked) arqs.forEach((a) => sel.add(a.path));
-    pastasAssin = '';
-    if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+    atualizarCabecalhoBulk(bar, arqs, sel);
+    box.querySelectorAll('[data-arq-path]').forEach((el) => {
+      const ativo = sel.has(el.dataset.arqPath);
+      el.classList.toggle('selecionado', ativo);
+      const inp = el.querySelector('input[type="checkbox"]');
+      if (inp) inp.checked = ativo;
+    });
   };
-  lbl.append(chkAll, document.createTextNode(sel.size > 0 ? `${sel.size} selecionado(s)` : 'Selecionar todos'));
+  lbl.append(chkAll, txt);
+
+  const dir = document.createElement('div');
+  dir.className = 'pasta-bulk-acoes';
+
+  const viewWrap = document.createElement('div');
+  viewWrap.className = 'pasta-view-btns';
+  for (const [modo, icone, titulo] of [['lista', '☰', 'Modo lista'], ['grade', '⊞', 'Modo grade']]) {
+    const bv = document.createElement('button');
+    bv.type = 'button';
+    bv.className = 'pasta-view-btn' + (pastaModoVisual === modo ? ' ativo' : '');
+    bv.textContent = icone;
+    bv.title = titulo;
+    bv.onclick = () => {
+      if (pastaModoVisual === modo) return;
+      pastaModoVisual = modo;
+      try { localStorage.setItem(VIEW_KEY, modo); } catch {}
+      pastasAssin = '';
+      if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+    };
+    viewWrap.appendChild(bv);
+  }
+
   const btBulk = document.createElement('button');
-  btBulk.className = 'perigo mini';
+  btBulk.className = 'perigo mini bt-bulk-del';
   btBulk.textContent = sel.size > 0 ? `Apagar selecionados (${sel.size})` : 'Apagar selecionados';
   btBulk.disabled = sel.size === 0;
   btBulk.onclick = async () => {
@@ -382,8 +562,56 @@ function criarBarraBulk(chave, arqs, sel) {
     toast(`${res.removidos} arquivo(s) apagado(s).`);
     await recarregarArquivosPasta(chave);
   };
-  bar.append(lbl, btBulk);
+
+  dir.append(viewWrap, btBulk);
+  bar.append(lbl, dir);
   return bar;
+}
+
+function criarItemArquivo(a, sel, bar, arqs) {
+  const marcado = sel.has(a.path);
+  const el = document.createElement('label');
+  el.className = (pastaModoVisual === 'grade' ? 'pasta-arq-card' : 'pasta-arq-item') + (marcado ? ' selecionado' : '');
+  el.dataset.arqPath = a.path;
+
+  const chk = document.createElement('input');
+  chk.type = 'checkbox';
+  if (pastaModoVisual === 'grade') chk.className = 'card-chk';
+  chk.checked = marcado;
+  chk.onchange = () => {
+    if (chk.checked) sel.add(a.path);
+    else sel.delete(a.path);
+    el.classList.toggle('selecionado', chk.checked);
+    atualizarCabecalhoBulk(bar, arqs, sel);
+  };
+
+  const preview = criarPreviewThumb(a);
+  const dt = fmtDataCurta(a.mtime);
+
+  if (pastaModoVisual === 'grade') {
+    const nm = document.createElement('span');
+    nm.className = 't';
+    nm.textContent = a.nome;
+    nm.title = a.relPath || a.path;
+    const meta = document.createElement('div');
+    meta.className = 'pasta-arq-meta';
+    meta.innerHTML = `<span>${fmt(a.size)}</span><span>${dt}</span>`;
+    el.append(chk, preview, nm, meta);
+    return el;
+  }
+
+  const info = document.createElement('div');
+  info.className = 'pasta-arq-info';
+  const nm = document.createElement('span');
+  nm.className = 't';
+  nm.textContent = a.relPath || a.nome;
+  nm.title = a.path;
+  const meta = document.createElement('div');
+  meta.className = 'pasta-arq-meta';
+  meta.textContent = [fmt(a.size), dt, a.cifrado ? 'cifrado' : ''].filter(Boolean).join(' · ');
+  info.append(nm, meta);
+  el.append(chk, preview, info);
+  return el;
 }
 
 function criarListaArquivosPasta(chave) {
@@ -400,32 +628,33 @@ function criarListaArquivosPasta(chave) {
     return box;
   }
   const sel = selSet(chave);
-  box.appendChild(criarBarraBulk(chave, arqs, sel));
-  const maxItens = Math.min(arqs.length, 300);
-  for (let i = 0; i < maxItens; i += 1) {
+  const bar = criarBarraBulk(chave, arqs, sel, box);
+  box.appendChild(bar);
+
+  const limite = pastaLimite.get(chave) || PAGINA_PASTA;
+  const visiveis = Math.min(arqs.length, limite);
+  const cont = document.createElement('div');
+  cont.className = pastaModoVisual === 'grade' ? 'pasta-arqs-grade' : 'pasta-arqs-lista';
+  for (let i = 0; i < visiveis; i += 1) {
     const a = arqs[i];
-    if (!a || !a.path) continue;
-    const item = document.createElement('label');
-    item.className = 'pasta-arq-item';
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.checked = sel.has(a.path);
-    chk.onchange = () => {
-      if (!a.path) return;
-      if (chk.checked) sel.add(a.path);
-      else sel.delete(a.path);
+    if (a && a.path) cont.appendChild(criarItemArquivo(a, sel, bar, arqs));
+  }
+  box.appendChild(cont);
+
+  if (arqs.length > visiveis) {
+    const foot = document.createElement('div');
+    foot.className = 'pasta-pag-foot';
+    const btMais = document.createElement('button');
+    btMais.type = 'button';
+    btMais.className = 'sec mini';
+    btMais.textContent = `Carregar mais (${visiveis.toLocaleString('pt-BR')} de ${arqs.length.toLocaleString('pt-BR')})`;
+    btMais.onclick = () => {
+      pastaLimite.set(chave, limite + PAGINA_PASTA);
       pastasAssin = '';
       if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
     };
-    const nm = document.createElement('span');
-    nm.className = 't';
-    nm.textContent = a.relPath || a.nome;
-    nm.title = a.path;
-    const sz = document.createElement('span');
-    sz.className = 'tag';
-    sz.textContent = fmt(a.size);
-    item.append(chk, nm, sz);
-    box.appendChild(item);
+    foot.appendChild(btMais);
+    box.appendChild(foot);
   }
   return box;
 }
@@ -476,7 +705,8 @@ function criarBarraConfirmarPasta(p, nome) {
 function criarLinhaPasta(p) {
   if (!p || !p.chave || !p.path) throw new Error('Item de pasta invalido');
   const wrap = document.createElement('div');
-  wrap.className = 'pasta-wrap';
+  const oculta = ehPastaOculta(p);
+  wrap.className = 'pasta-wrap' + (oculta ? ' oculta-sys' : '');
   const row = document.createElement('div');
   row.className = 'conv pasta-row';
   const nome = p.path.slice(1);
@@ -491,6 +721,7 @@ function criarLinhaPasta(p) {
       if (pastasAbertas.has(p.chave)) pastasAbertas.delete(p.chave);
       else {
         pastasAbertas.add(p.chave);
+        pastaLimite.set(p.chave, PAGINA_PASTA);
         await recarregarArquivosPasta(p.chave);
       }
       pastasAssin = '';
@@ -498,7 +729,7 @@ function criarLinhaPasta(p) {
     };
     row.appendChild(btExp);
   }
-  row.insertAdjacentHTML('beforeend', `${FOLDER_SVG}<span class="t"></span><span class="tag"></span><i class="pasta-dot"></i>`);
+  row.insertAdjacentHTML('beforeend', `${FOLDER_SVG}<span class="t"></span>${oculta ? '<span class="pasta-badge-sys">sistema</span>' : ''}<span class="tag"></span><i class="pasta-dot"></i>`);
   row.querySelector('.t').textContent = nome;
   row.querySelector('.t').title = p.title && p.title !== nome ? `Canal "${p.title}"` : nome;
   row.querySelector('.tag').textContent = p.apagado ? 'apagado' : p.off ? 'fora' : `${p.arquivos.toLocaleString('pt-BR')} arq.`;
@@ -538,19 +769,31 @@ function podarEstadoPastas(lista) {
   const ativas = new Set(lista.map((p) => p.chave));
   for (const k of [...pastaSel.keys()]) if (!ativas.has(k)) pastaSel.delete(k);
   for (const k of [...pastaArqsCache.keys()]) if (!ativas.has(k)) pastaArqsCache.delete(k);
+  for (const k of [...pastaLimite.keys()]) if (!ativas.has(k)) pastaLimite.delete(k);
 }
 
 function desenharPastas(lista) {
   if (!Array.isArray(lista)) return;
   podarEstadoPastas(lista);
-  const estadoUi = JSON.stringify([lista, [...pastasAbertas], [...pastasConfirm]]);
+  const qtdOcultas = lista.filter(ehPastaOculta).length;
+  const lblOc = $('lblOcultas');
+  const wrapOc = $('wrapOcultas');
+  if (lblOc) lblOc.textContent = qtdOcultas > 0 ? `Ocultas (${qtdOcultas})` : 'Ocultas';
+  if (wrapOc) wrapOc.classList.toggle('tem-ocultas', qtdOcultas > 0);
+  const visiveis = mostrarPastasOcultas ? lista : lista.filter((p) => !ehPastaOculta(p));
+  const estadoUi = JSON.stringify([visiveis, [...pastasAbertas], [...pastasConfirm], mostrarPastasOcultas, pastaModoVisual, [...pastaLimite.entries()]]);
   if (estadoUi === pastasAssin) return;
   pastasAssin = estadoUi;
   const el = $('listaPastas');
   if (!el) return;
-  if (!lista.length) { el.innerHTML = '<p class="vazio">Nenhuma pasta ainda.</p>'; return; }
+  if (!visiveis.length) {
+    el.innerHTML = qtdOcultas > 0
+      ? '<p class="vazio">Nenhuma pasta visível. Marque "Ocultas" acima para ver pastas de sistema.</p>'
+      : '<p class="vazio">Nenhuma pasta ainda.</p>';
+    return;
+  }
   el.innerHTML = '';
-  for (const p of lista) el.appendChild(criarLinhaPasta(p));
+  for (const p of visiveis) el.appendChild(criarLinhaPasta(p));
 }
 
 const rotulo = { salvas: 'Mensagens Salvas', canal: 'Canal', grupo: 'Grupo' };

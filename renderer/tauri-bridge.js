@@ -5,12 +5,15 @@ const _ID_CMDS = {
   instalarWinfsp: "instalar_winfsp", abrirUnidade: "abrir_unidade", letras: "letras",
   backup: "backup", conversas: "conversas", salvarSync: "salvar_sync",
   sincronizar: "sincronizar", buscarMudancas: "buscar_mudancas", reativarPasta: "reativar_pasta",
-  listarArquivosPasta: "listar_arquivos_pasta", apagarArquivosBulk: "apagar_arquivos_bulk",
+  listarArquivosPasta: "listar_arquivos_pasta", obterMiniatura: "obter_miniatura",
+  apagarArquivosBulk: "apagar_arquivos_bulk",
   sair: "sair", abrirDados: "abrir_dados", opcoes: "opcoes", salvarOpcoes: "salvar_opcoes",
   escolherPastaCache: "escolher_pasta_cache", cifraLigar: "cifra_ligar",
   cifraDesligar: "cifra_desligar", cifraDesbloquear: "cifra_desbloquear",
   verificarAtualizacao: "verificar_atualizacao", instalarAtualizacao: "instalar_atualizacao",
 };
+
+let _idUpdDispensada = null;
 
 function _idErroMsg(erro) {
   if (typeof erro === "string" && erro.length > 0) return erro;
@@ -31,42 +34,87 @@ function _idCall(invoke, cmd) {
   };
 }
 
-function _idLigarBotaoUpdate(bt, bar) {
-  if (!bt) throw new Error("Botao de atualizacao ausente");
-  if (!bar) throw new Error("Banner de atualizacao ausente");
-  bt.onclick = async () => {
-    bt.disabled = true;
-    bt.textContent = "Baixando...";
-    const r = await window.api.instalarAtualizacao();
-    if (!r || !r.ok) {
-      bt.disabled = false;
-      bt.textContent = "Atualizar agora";
-      const txt = bar.querySelector("#updTxt");
-      if (txt) txt.textContent = (r && r.error) || "Falha ao atualizar";
-    }
-  };
+function _idLigarBotoesUpdate(bar, info) {
+  const btAgora = bar.querySelector("#btUpdAgora");
+  const btDepois = bar.querySelector("#btUpdDepois");
+  if (btDepois) {
+    btDepois.onclick = () => {
+      _idUpdDispensada = info.versaoNova || "__dispensada__";
+      bar.remove();
+    };
+  }
+  if (btAgora) {
+    btAgora.onclick = async () => {
+      btAgora.disabled = true;
+      btAgora.textContent = info.modoAssistido ? "Abrindo..." : "Baixando...";
+      const sub = bar.querySelector("#updSub");
+      const r = await window.api.instalarAtualizacao();
+      if (!r || !r.ok) {
+        btAgora.disabled = false;
+        btAgora.textContent = info.modoAssistido ? "Baixar atualização" : "Atualizar agora";
+        if (sub) sub.textContent = (r && r.error) || "Falha ao atualizar";
+      } else if (info.modoAssistido) {
+        btAgora.disabled = false;
+        btAgora.textContent = "Baixar atualização";
+        if (sub) sub.textContent = "Link aberto no navegador para concluir a instalação.";
+      }
+    };
+  }
 }
 
-function _idAtualizarBanner(info) {
+function _idAtualizarBanner(info, forcar) {
   if (!info || typeof info !== "object") return;
   if (!info.disponivel || !info.versaoNova) return;
+  if (!forcar && !info.baixando && _idUpdDispensada === info.versaoNova) return;
+  if (forcar) _idUpdDispensada = null;
+
   let bar = document.getElementById("bannerUpdate");
   if (!bar) {
     const mainEl = document.querySelector("main");
     if (!mainEl) return;
     bar = document.createElement("div");
     bar.id = "bannerUpdate";
-    bar.className = "aviso compact-aviso banner-update";
-    bar.innerHTML = "<span id=\"updTxt\"></span><button class=\"prim mini\" id=\"btUpdAgora\">Atualizar agora</button>";
+    bar.className = "banner-update";
+    bar.innerHTML =
+      '<div class="banner-update-top">' +
+      '  <div class="banner-update-info"><b id="updTitulo"></b><small id="updSub"></small></div>' +
+      '  <div class="banner-update-acoes">' +
+      '    <button class="prim compact" id="btUpdAgora">Atualizar agora</button>' +
+      '    <button class="sec compact" id="btUpdDepois">Depois</button>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="barra upd-barra oculto" id="updBarra"><i id="updProg"></i></div>';
     mainEl.prepend(bar);
-    const bt = bar.querySelector("#btUpdAgora");
-    if (bt) _idLigarBotaoUpdate(bt, bar);
   }
-  const txt = bar.querySelector("#updTxt");
-  if (!txt) return;
-  txt.textContent = info.baixando
-    ? `Baixando atualizacao v${info.versaoNova}... (${info.progressoPct || 0}%)`
-    : `Atualizacao disponivel: v${info.versaoNova} (atual: v${info.versaoAtual})`;
+  _idLigarBotoesUpdate(bar, info);
+
+  const tit = bar.querySelector("#updTitulo");
+  const sub = bar.querySelector("#updSub");
+  const btAgora = bar.querySelector("#btUpdAgora");
+  const btDepois = bar.querySelector("#btUpdDepois");
+  const barra = bar.querySelector("#updBarra");
+  const prog = bar.querySelector("#updProg");
+  const pct = Math.max(0, Math.min(100, Number(info.progressoPct) || 0));
+
+  if (tit) tit.textContent = `Nova versão ${info.versaoNova} disponível`;
+  if (info.baixando) {
+    if (sub) sub.textContent = pct >= 100 ? "Instalando e reiniciando..." : `Baixando atualização v${info.versaoNova}... (${pct}%)`;
+    if (btAgora) { btAgora.disabled = true; btAgora.textContent = `${pct}%`; }
+    if (btDepois) btDepois.classList.add("oculto");
+    if (barra) barra.classList.remove("oculto");
+    if (prog) prog.style.width = `${pct}%`;
+  } else {
+    const detalhe = info.modoAssistido
+      ? `Versão atual: v${info.versaoAtual} · Atualização assistida via GitHub Releases`
+      : `Versão atual: v${info.versaoAtual} · Instalação automática com reinício`;
+    if (sub) sub.textContent = detalhe;
+    if (btAgora) {
+      btAgora.disabled = false;
+      btAgora.textContent = info.modoAssistido ? "Baixar atualização" : "Atualizar agora";
+    }
+    if (btDepois) btDepois.classList.remove("oculto");
+    if (barra) barra.classList.add("oculto");
+  }
 }
 
 function _idRegistrarEspeciais(api, invoke, listen) {
@@ -88,10 +136,11 @@ function _idRegistrarEspeciais(api, invoke, listen) {
     if (!nova) return Promise.resolve({ ok: false, error: "Informe a nova senha" });
     return trocarCifra({ atual: String(atual), nova: String(nova) });
   };
+  api.mostrarBannerAtualizacao = (info) => _idAtualizarBanner(info, true);
   api.aoErro = (fn) => listen("erro", (e) => fn(e.payload));
   api.aoAtualizar = (fn) => listen("atualizacao", (e) => fn(e.payload));
   api.aoMudarEstado = (fn) => listen("estado", (e) => {
-    if (e.payload && e.payload.update) _idAtualizarBanner(e.payload.update);
+    if (e.payload && e.payload.update) _idAtualizarBanner(e.payload.update, false);
     fn(e.payload);
   });
 }
@@ -108,7 +157,7 @@ function _idInitTauriBridge() {
   }
   _idRegistrarEspeciais(api, invoke, listen);
   window.api = api;
-  listen("atualizacao", (e) => _idAtualizarBanner(e.payload)).catch((err) => {
+  listen("atualizacao", (e) => _idAtualizarBanner(e.payload, false)).catch((err) => {
     console.warn("Ouvinte de atualizacao indisponivel:", err);
   });
 }

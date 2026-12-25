@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinSet;
 
 const ESPERA_LEGENDA_MS: u64 = 10 * 60 * 1000;
@@ -62,7 +62,32 @@ pub struct ResumoPasta {
     pub title: String,
     pub off: bool,
     pub apagado: bool,
+    pub oculta: bool,
     pub arquivos: usize,
+}
+
+/// Retorna `true` para pastas ocultas/lixeira do sistema (`.Trash-*`, `$RECYCLE.BIN`,
+/// `System Volume Information`, `.DS_Store`, `lost+found` e qualquer nome iniciado por `.`).
+#[must_use]
+pub fn eh_pasta_oculta_sistema(path_ou_nome: &str) -> bool {
+    let limpo = path_ou_nome.trim().trim_start_matches(['/', '\\']);
+    let seg = limpo.split(['/', '\\']).next().unwrap_or(limpo).trim();
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.starts_with('.') {
+        return true;
+    }
+    let baixa = seg.to_ascii_lowercase();
+    matches!(
+        baixa.as_str(),
+        "$recycle.bin"
+            | "system volume information"
+            | "lost+found"
+            | "recycler"
+            | "thumbs.db"
+            | "desktop.ini"
+    )
 }
 
 fn agora_ms() -> u64 {
@@ -201,6 +226,7 @@ pub async fn garantir_pasta_inbox(
 }
 
 /// Resolve ou cria o canal privado onde gravar um novo arquivo em `p` (`None` = canal principal).
+/// Ignora pastas ocultas/lixeira do sistema para nao criar canais indesejados (`.Trash-*`, etc.).
 ///
 /// # Errors
 /// Retorna erro se nao conseguir criar o canal no Telegram.
@@ -212,6 +238,9 @@ pub async fn canal_para(
     let Some(top) = topo(p) else {
         return Ok(None);
     };
+    if eh_pasta_oculta_sistema(&top) {
+        return Ok(None);
+    }
     if norm(p) == top {
         let mapa = ler_mapa(index);
         let inbox_key = key_of(&format!("/{INBOX_CHANNEL_TITLE}"));
@@ -236,6 +265,132 @@ pub async fn canal_para(
     let e = criar_ou_religar(storage, &mut mapa, &top).await?;
     gravar_mapa(index, &mapa);
     Ok(Some(e.chat_ref))
+}
+
+fn resolver_canal_existente(
+    idx: &mut IndexStore,
+    p: &str,
+    top: &str,
+) -> Result<Option<ChatRef>, Option<String>> {
+    if norm(p) == top {
+        let mapa = ler_mapa(idx);
+        let inbox_key = key_of(&format!("/{INBOX_CHANNEL_TITLE}"));
+        return Ok(mapa
+            .get(&inbox_key)
+            .filter(|e| !e.off && !e.apagado)
+            .map(|e| e.chat_ref.clone()));
+    }
+    if !idx
+        .get(top)
+        .is_some_and(crate::index_store::NoIndice::eh_pasta)
+    {
+        return Ok(None);
+    }
+    let mut mapa = ler_mapa(idx);
+    let k = key_of(top);
+    if let Some(e) = mapa.get_mut(&k) {
+        if !e.off {
+            return Ok(Some(e.chat_ref.clone()));
+        }
+        if !e.apagado {
+            e.off = false;
+            e.at = agora_ms();
+            e.last_id = 0;
+            let cref = e.chat_ref.clone();
+            gravar_mapa(idx, &mapa);
+            return Ok(Some(cref));
+        }
+    }
+    Err(Some(base_of(top)))
+}
+
+/// Versao sem segurar o lock de `IndexStore` durante RPCs do Telegram (usada em `WebDAV` e `Engine`).
+///
+/// # Errors
+/// Retorna erro se nao conseguir criar o canal privado no Telegram.
+pub async fn canal_para_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+    p: &str,
+) -> Result<Option<ChatRef>, String> {
+    let Some(top) = topo(p) else {
+        return Ok(None);
+    };
+    if eh_pasta_oculta_sistema(&top) {
+        return Ok(None);
+    }
+    let titulo = {
+        let mut idx = indice.lock().await;
+        match resolver_canal_existente(&mut idx, p, &top) {
+            Ok(res) => return Ok(res),
+            Err(Some(t)) => t,
+            Err(None) => return Ok(None),
+        }
+    };
+    let chat_ref = storage.criar_canal(&titulo).await?;
+    let mut idx = indice.lock().await;
+    let mut mapa = ler_mapa(&idx);
+    let k = key_of(&top);
+    if let Some(ex) = mapa.get(&k).filter(|e| !e.off) {
+        return Ok(Some(ex.chat_ref.clone()));
+    }
+    mapa.insert(
+        k,
+        EntradaPasta {
+            path: top,
+            title: titulo,
+            chat_ref: chat_ref.clone(),
+            last_id: 0,
+            at: agora_ms(),
+            off: false,
+            apagado: false,
+        },
+    );
+    gravar_mapa(&mut idx, &mapa);
+    Ok(Some(chat_ref))
+}
+
+/// Garante `/InfinityDisk/` sem segurar lock de `IndexStore` durante RPCs do Telegram.
+///
+/// # Errors
+/// Retorna erro se nao conseguir criar o canal de uso no Telegram ou a pasta no indice.
+pub async fn garantir_pasta_inbox_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+) -> Result<(EntradaPasta, bool), String> {
+    let pasta_inbox = format!("/{INBOX_CHANNEL_TITLE}");
+    let chave = key_of(&pasta_inbox);
+    {
+        let mut idx = indice.lock().await;
+        let mapa = ler_mapa(&idx);
+        if let Some(e) = mapa.get(&chave).cloned() {
+            if !e.off && !e.apagado {
+                if idx.get(&e.path).is_none() {
+                    let _ = idx.mkdirp(&e.path, true).map_err(|err| err.to_string())?;
+                }
+                return Ok((e, false));
+            }
+        }
+    }
+    let (chat_ref, criado) = storage.ensure_inbox_channel().await?;
+    let mut idx = indice.lock().await;
+    let _ = idx
+        .mkdirp(&pasta_inbox, true)
+        .map_err(|err| err.to_string())?;
+    let mut mapa = ler_mapa(&idx);
+    let ent = EntradaPasta {
+        path: pasta_inbox,
+        title: INBOX_CHANNEL_TITLE.to_string(),
+        chat_ref,
+        last_id: 0,
+        at: agora_ms(),
+        off: false,
+        apagado: false,
+    };
+    mapa.insert(chave, ent.clone());
+    gravar_mapa(&mut idx, &mapa);
+    let _ = idx.save_now();
+    Ok((ent, criado))
 }
 
 async fn criar_ou_religar(
@@ -602,6 +757,9 @@ fn registrar_canal_novo(
     index: &mut IndexStore,
     mapa: &mut HashMap<String, EntradaPasta>,
 ) -> Result<Option<String>, String> {
+    if eh_pasta_oculta_sistema(&c.title) {
+        return Ok(None);
+    }
     let ja_no_sync = index
         .meta
         .get("sync")
@@ -936,35 +1094,412 @@ pub async fn verificar_apagados(
     Ok((restos_orfas, logs))
 }
 
-/// Lista resumida de todas as pastas-canais para exibicao no painel.
+/// Lista resumida de todas as pastas-canais para exibicao no painel em passada unica O(N).
 #[must_use]
 pub fn lista(index: &IndexStore) -> Vec<ResumoPasta> {
     let mapa = ler_mapa(index);
+    let contagens = index.contar_arquivos_por_topo();
     let mut saida: Vec<ResumoPasta> = mapa
         .into_iter()
         .map(|(chave, e)| {
-            let prefixo = format!("{chave}/");
             let arquivos = if e.off {
                 0
             } else {
-                index
-                    .nodes
-                    .values()
-                    .filter(|n| n.eh_arquivo() && key_of(&n.path).starts_with(&prefixo))
-                    .count()
+                contagens.get(&chave).copied().unwrap_or(0)
             };
+            let oculta = eh_pasta_oculta_sistema(&e.path) || eh_pasta_oculta_sistema(&e.title);
             ResumoPasta {
                 chave,
                 path: e.path,
                 title: e.title,
                 off: e.off,
                 apagado: e.apagado,
+                oculta,
                 arquivos,
             }
         })
         .collect();
     saida.sort_by_key(|a| a.path.to_lowercase());
     saida
+}
+
+/// Encaminha arquivos de `top` para `canal_ref` sem segurar lock de `IndexStore` durante RPCs.
+///
+/// # Errors
+/// Retorna erro se a listagem da subarvore falhar.
+pub async fn realocar_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+    top: &str,
+    canal_ref: &ChatRef,
+) -> Result<(usize, Vec<Parte>), String> {
+    let grupos = {
+        let idx = indice.lock().await;
+        coletar_grupos_realocacao(&idx, top, canal_ref)?
+    };
+    let mut movidos = 0usize;
+    let mut antigos = Vec::new();
+    for (_chave, (origem, itens)) in grupos {
+        for lote in itens.chunks(100) {
+            let ids: Vec<i64> = lote.iter().map(|(_, _, id)| *id).collect();
+            let Ok(novos) = storage.encaminhar(origem.as_ref(), &ids, canal_ref).await else {
+                continue;
+            };
+            let mut idx = indice.lock().await;
+            for (j, (caminho, idx_parte, _)) in lote.iter().enumerate() {
+                let Some(Some(novo_id)) = novos.get(j) else {
+                    continue;
+                };
+                if let Some(pt) = idx
+                    .get_mut(caminho)
+                    .and_then(|n| n.parts.as_mut())
+                    .and_then(|v| v.get_mut(*idx_parte))
+                {
+                    antigos.push(pt.clone());
+                    pt.msg_id = *novo_id;
+                    pt.chat = Some(canal_ref.clone());
+                    pt.dono = Some(true);
+                    movidos += 1;
+                }
+            }
+            if movidos > 0 {
+                idx.rev = idx.rev.saturating_add(1);
+            }
+        }
+    }
+    Ok((movidos, antigos))
+}
+
+fn aplicar_canais_detectados(
+    idx: &mut IndexStore,
+    canais: &[crate::telegram::CanalPrivadoTg],
+    confirmados_apagados: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut mapa = ler_mapa(idx);
+    let mut eventos = Vec::new();
+    let mut alterou = false;
+    for c in canais {
+        let existente = por_canal(&mapa, &c.id).map(|(k, e)| (k.clone(), e.clone()));
+        if let Some((chave_antiga, ent_antiga)) = existente {
+            if let Some(ev) =
+                atualizar_pasta_existente(c, &chave_antiga, &ent_antiga, idx, &mut mapa)
+            {
+                eventos.push(ev);
+                alterou = true;
+            }
+        } else if let Some(ev) = registrar_canal_novo(c, idx, &mut mapa)? {
+            eventos.push(ev);
+            alterou = true;
+        }
+    }
+    for k in confirmados_apagados {
+        let Some(ent) = mapa.get(k).cloned() else {
+            continue;
+        };
+        if let Some(m) = mapa.get_mut(k) {
+            m.off = true;
+            m.apagado = true;
+            m.at = agora_ms();
+        }
+        if idx.get(&ent.path).is_some() {
+            let _ = idx.remove(&ent.path);
+        }
+        eventos.push(format!(
+            "O canal \"{}\" foi apagado no Telegram: a pasta {} saiu da unidade.",
+            ent.title, ent.path
+        ));
+        alterou = true;
+    }
+    if alterou {
+        gravar_mapa(idx, &mapa);
+    }
+    Ok(eventos)
+}
+
+/// Detecta canais privados novos/renomeados/apagados sem segurar lock durante rede.
+///
+/// # Errors
+/// Retorna erro se a consulta de canais falhar.
+pub async fn detectar_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+) -> Result<Vec<String>, String> {
+    let canais = storage.meus_canais().await?;
+    let vistos: HashSet<String> = canais.iter().map(|c| c.id.clone()).collect();
+    let suspeitos_apagados: Vec<(String, ChatRef)> = {
+        let idx = indice.lock().await;
+        ler_mapa(&idx)
+            .into_iter()
+            .filter(|(_, e)| {
+                !e.off
+                    && !e
+                        .chat_ref
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| vistos.contains(id))
+            })
+            .map(|(k, e)| (k, e.chat_ref))
+            .collect()
+    };
+    let mut confirmados_apagados = HashSet::new();
+    for (k, cref) in suspeitos_apagados {
+        if !storage.canal_existe(&cref).await {
+            confirmados_apagados.insert(k);
+        }
+    }
+    let mut idx = indice.lock().await;
+    aplicar_canais_detectados(&mut idx, &canais, &confirmados_apagados)
+}
+
+fn aplicar_importacao_pastas(
+    idx: &mut IndexStore,
+    recebidos: Vec<(String, Vec<MensagemMidia>)>,
+) -> Result<(usize, Vec<String>), String> {
+    let mut conhecidas: HashSet<String> = idx.used_tags();
+    let mut mapa = ler_mapa(idx);
+    let mut total = 0usize;
+    let mut logs = Vec::new();
+    let mut alterou = false;
+    for (k, msgs) in recebidos {
+        let Some(mut ent) = mapa.get(&k).cloned() else {
+            continue;
+        };
+        let (novos, mudou) = aplicar_msgs_canal(idx, &mut ent, msgs, &mut conhecidas)?;
+        if mudou {
+            mapa.insert(k, ent.clone());
+            alterou = true;
+        }
+        if novos > 0 {
+            total += novos;
+            logs.push(format!(
+                "Canal \"{}\": {novos} arquivo(s) novo(s) na pasta {}.",
+                ent.title, ent.path
+            ));
+        }
+    }
+    if alterou {
+        gravar_mapa(idx, &mapa);
+    }
+    Ok((total, logs))
+}
+
+/// Importa arquivos novos dos canais-pasta em paralelo sem segurar lock durante a rede.
+///
+/// # Errors
+/// Retorna erro se a varredura ou atualizacao do indice falhar.
+pub async fn importar_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+) -> Result<(usize, Vec<String>), String> {
+    let ativos: Vec<(String, ChatRef, i64)> = {
+        let idx = indice.lock().await;
+        ler_mapa(&idx)
+            .into_iter()
+            .filter(|(_, e)| !e.off)
+            .map(|(k, e)| (k, e.chat_ref, e.last_id))
+            .collect()
+    };
+    let sem = Arc::new(Semaphore::new(MAX_CONCORRENCIA_PASTAS));
+    let mut tarefas: JoinSet<(String, Result<Vec<MensagemMidia>, String>)> = JoinSet::new();
+    for (k, chat_ref, last_id) in ativos {
+        let st = storage.clone();
+        let sem_c = Arc::clone(&sem);
+        tarefas.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (k, Err("Semaforo de pastas fechado.".to_string()));
+            };
+            (k, st.varrer_canal(&chat_ref, last_id).await)
+        });
+    }
+    let mut recebidos = Vec::new();
+    while let Some(joined) = tarefas.join_next().await {
+        let (k, res) = joined.map_err(|e| format!("Task de pasta falhou: {e}"))?;
+        let msgs = res?;
+        if !msgs.is_empty() {
+            recebidos.push((k, msgs));
+        }
+    }
+    if recebidos.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut idx = indice.lock().await;
+    aplicar_importacao_pastas(&mut idx, recebidos)
+}
+
+fn coletar_alvos_verificacao(idx: &IndexStore) -> Vec<(EntradaPasta, Vec<(String, i64)>)> {
+    let mapa = ler_mapa(idx);
+    let mut saida = Vec::new();
+    for ent in mapa.into_values().filter(|e| !e.off) {
+        let Ok(arqs) = idx.arquivos_sob(&ent.path) else {
+            continue;
+        };
+        let mut itens = Vec::new();
+        for arq in arqs {
+            if let Some(pts) = idx.get(&arq).and_then(|n| n.parts.as_ref()) {
+                for pt in pts {
+                    if pt.chat.as_ref().and_then(|c| c.id.as_deref()) == ent.chat_ref.id.as_deref()
+                    {
+                        itens.push((arq.clone(), pt.msg_id));
+                    }
+                }
+            }
+        }
+        if !itens.is_empty() {
+            saida.push((ent, itens));
+        }
+    }
+    saida
+}
+
+/// Verifica mensagens apagadas nos canais sem segurar lock durante RPCs.
+///
+/// # Errors
+/// Retorna erro se a consulta ao Telegram falhar.
+pub async fn verificar_apagados_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+) -> Result<(Vec<Parte>, Vec<String>), String> {
+    let alvos = {
+        let idx = indice.lock().await;
+        coletar_alvos_verificacao(&idx)
+    };
+    let mut restos_orfas = Vec::new();
+    let mut logs = Vec::new();
+    for (ent, itens) in alvos {
+        let mut sumiram = HashSet::new();
+        for lote in itens.chunks(100) {
+            let ids: Vec<i64> = lote.iter().map(|(_, id)| *id).collect();
+            let existe = storage.mensagens_existem(&ent.chat_ref, &ids).await?;
+            for (j, (caminho, _)) in lote.iter().enumerate() {
+                if existe.get(j).copied() == Some(false) {
+                    sumiram.insert(caminho.clone());
+                }
+            }
+        }
+        if sumiram.is_empty() {
+            continue;
+        }
+        let qtd = sumiram.len();
+        let mut idx = indice.lock().await;
+        for p in sumiram {
+            if let Ok(rem) = idx.remove(&p) {
+                for pt in rem {
+                    if pt.chat.as_ref().and_then(|c| c.id.as_deref()) != ent.chat_ref.id.as_deref()
+                    {
+                        restos_orfas.push(pt);
+                    }
+                }
+            }
+        }
+        logs.push(format!(
+            "Canal \"{}\": {qtd} arquivo(s) apagado(s) no Telegram sairam da pasta.",
+            ent.title
+        ));
+    }
+    Ok((restos_orfas, logs))
+}
+
+/// Apaga pasta-canal sem segurar lock durante exclusao do canal no Telegram.
+///
+/// # Errors
+/// Retorna erro se a pasta nao existir ou a exclusao no Telegram falhar.
+pub async fn apagar_pasta_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+    chave: &str,
+    apagar_no_telegram: bool,
+) -> Result<(EntradaPasta, Vec<Parte>), String> {
+    let ent = {
+        let idx = indice.lock().await;
+        ler_mapa(&idx)
+            .get(chave)
+            .cloned()
+            .ok_or_else(|| "Pasta nao encontrada.".to_string())?
+    };
+    if apagar_no_telegram && !ent.apagado {
+        storage.apagar_canal(&ent.chat_ref).await?;
+    }
+    let mut idx = indice.lock().await;
+    let mut mapa = ler_mapa(&idx);
+    let mut restos_outros = Vec::new();
+    if idx.get(&ent.path).is_some() {
+        let removidas = idx.remove(&ent.path).map_err(|e| e.to_string())?;
+        if apagar_no_telegram {
+            for pt in removidas {
+                let mesmo =
+                    pt.chat.as_ref().and_then(|c| c.id.as_deref()) == ent.chat_ref.id.as_deref();
+                if !mesmo {
+                    restos_outros.push(pt);
+                }
+            }
+        }
+    }
+    if apagar_no_telegram {
+        mapa.remove(chave);
+    } else if let Some(m) = mapa.get_mut(chave) {
+        m.off = true;
+        m.at = agora_ms();
+    }
+    gravar_mapa(&mut idx, &mapa);
+    let _ = idx.save_now();
+    Ok((ent, restos_outros))
+}
+
+/// Remove varios arquivos em lote sem segurar lock durante `deleteMessages` no Telegram.
+///
+/// # Errors
+/// Retorna erro se a lista estiver vazia ou se a exclusao no Telegram falhar.
+pub async fn apagar_arquivos_bulk_lock_safe(
+    storage: &StorageBackend,
+    indice: &Arc<AsyncMutex<IndexStore>>,
+    caminhos: &[String],
+) -> Result<ResultadoApagarBulk, String> {
+    if caminhos.is_empty() {
+        return Err("Selecione pelo menos um arquivo para apagar.".to_string());
+    }
+    let (removidos, grupos) = {
+        let mut idx = indice.lock().await;
+        let mut rem_count = 0usize;
+        let mut partes_removidas = Vec::new();
+        for p in caminhos {
+            let n = norm(p);
+            if n == "/" {
+                continue;
+            }
+            if let Ok(pts) = idx.remove(&n) {
+                rem_count += 1;
+                partes_removidas.extend(pts);
+            }
+        }
+        let usadas = idx.used_tags();
+        let mut grupos: HashMap<String, (Option<ChatRef>, Vec<i64>)> = HashMap::new();
+        for pt in partes_removidas {
+            if (pt.chat.is_some() && pt.dono != Some(true)) || usadas.contains(&tag_parte(&pt)) {
+                continue;
+            }
+            let k = pt.chat.as_ref().map_or_else(String::new, |c| {
+                serde_json::to_string(c).unwrap_or_default()
+            });
+            grupos
+                .entry(k)
+                .or_insert_with(|| (pt.chat.clone(), Vec::new()))
+                .1
+                .push(pt.msg_id);
+        }
+        let _ = idx.save_now();
+        (rem_count, grupos)
+    };
+    let mut mensagens_apagadas = 0usize;
+    for (_k, (chat_ref, mut ids)) in grupos {
+        ids.sort_unstable();
+        ids.dedup();
+        storage.delete_messages(&ids, chat_ref.as_ref()).await?;
+        mensagens_apagadas += ids.len();
+    }
+    Ok(ResultadoApagarBulk {
+        removidos,
+        mensagens_apagadas,
+    })
 }
 
 #[cfg(test)]
@@ -1115,6 +1650,48 @@ mod tests {
         let (novos, _) = importar(&backend, &mut idx).await?;
         assert_eq!(novos, 1);
         assert!(idx.get("/InfinityDisk/celular.jpg").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignora_pastas_ocultas_lixeira_e_marca_oculta_na_lista() -> Result<(), String> {
+        assert!(eh_pasta_oculta_sistema("/.Trash-1000"));
+        assert!(eh_pasta_oculta_sistema(".DS_Store"));
+        assert!(eh_pasta_oculta_sistema("/$RECYCLE.BIN"));
+        assert!(eh_pasta_oculta_sistema("/System Volume Information"));
+        assert!(!eh_pasta_oculta_sistema("/Fotos"));
+
+        let mem = Arc::new(MemoriaStorage::novo());
+        let backend = StorageBackend::Memoria(Arc::clone(&mem));
+        let mut idx = IndexStore::new(PathBuf::from("/tmp/pastas-ocultas.json"));
+        idx.mkdir("/.Trash-1000").map_err(|e| e.to_string())?;
+        // Nao deve auto-criar canal para .Trash-1000.
+        assert!(canal_para(&backend, &mut idx, "/.Trash-1000/lixo.jpg")
+            .await?
+            .is_none());
+
+        // Mas uma pasta oculta ja salva no indice aparece com oculta=true para o usuario poder apagar.
+        let mut mapa = ler_mapa(&idx);
+        mapa.insert(
+            "/.trash-1000".to_string(),
+            EntradaPasta {
+                path: "/.Trash-1000".to_string(),
+                title: ".Trash-1000".to_string(),
+                chat_ref: ChatRef {
+                    kind: "channel".to_string(),
+                    id: Some("999".to_string()),
+                    hash: Some("111".to_string()),
+                },
+                last_id: 0,
+                at: 1,
+                off: false,
+                apagado: false,
+            },
+        );
+        gravar_mapa(&mut idx, &mapa);
+        let resumo = lista(&idx);
+        assert_eq!(resumo.len(), 1);
+        assert!(resumo[0].oculta);
         Ok(())
     }
 }

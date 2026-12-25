@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>InfinityDisk</title>
 <link rel="icon" type="image/png" href="icon.png">
@@ -122,6 +122,10 @@
         <div class="cartao compact card-pastas">
           <div class="card-head">
             <h2>Pastas = canais privados</h2>
+            <label class="toggle-ocultas" id="wrapOcultas" title="Mostrar pastas ocultas e lixeira do sistema (.Trash-*, $RECYCLE.BIN)">
+              <input type="checkbox" id="optMostrarOcultas">
+              <span id="lblOcultas">Ocultas</span>
+            </label>
           </div>
           <div class="convs lista-compacta" id="listaPastas">
             <p class="vazio">Nenhuma pasta ainda.</p>
@@ -293,6 +297,7 @@
           <div class="acoes">
             <button class="sec compact" id="btBackup">Salvar índice agora</button>
             <button class="sec compact" id="btDados">Abrir dados</button>
+            <button class="sec compact" id="btVerificarUpdate">Verificar atualizações</button>
             <button class="perigo compact" id="btSair">Sair da conta</button>
           </div>
           <details class="reg-details">

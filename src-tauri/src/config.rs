@@ -212,7 +212,7 @@ pub fn codificar_chave_dat(chave: &ChaveApi) -> String {
     B64.encode(xor_bytes(payload.as_bytes()))
 }
 
-/// Resolve a chave da API do Telegram: config local -> variaveis de ambiente -> `chave-api.dat`.
+/// Resolve a chave da API do Telegram: config local -> variaveis de ambiente (runtime/build) -> `chave-api.dat`.
 #[must_use]
 pub fn ler_chave_api(cfg: &ConfigApp, caminhos: &CaminhosApp) -> Option<ChaveApi> {
     if let (Some(id), Some(hash)) = (cfg.api_id.as_deref(), cfg.api_hash.as_deref()) {
@@ -228,6 +228,14 @@ pub fn ler_chave_api(cfg: &ConfigApp, caminhos: &CaminhosApp) -> Option<ChaveApi
             return Some(k);
         }
     }
+    if let (Some(id), Some(hash)) = (
+        option_env!("INFINITYDISK_API_ID"),
+        option_env!("INFINITYDISK_API_HASH"),
+    ) {
+        if let Some(k) = validar_chave_api(id, hash) {
+            return Some(k);
+        }
+    }
     let mut candidatos = vec![
         caminhos.pasta_config.join("chave-api.dat"),
         caminhos.pasta_dados.join("chave-api.dat"),
@@ -236,8 +244,13 @@ pub fn ler_chave_api(cfg: &ConfigApp, caminhos: &CaminhosApp) -> Option<ChaveApi
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidatos.push(dir.join("chave-api.dat"));
+            candidatos.push(dir.join("resources").join("chave-api.dat"));
             candidatos.push(dir.join("src").join("chave-api.dat"));
         }
+    }
+    if cfg!(target_os = "linux") {
+        candidatos.push(PathBuf::from("/usr/lib/InfinityDisk/chave-api.dat"));
+        candidatos.push(PathBuf::from("/usr/share/infinitydisk/chave-api.dat"));
     }
     for arq in candidatos {
         if let Ok(txt) = fs::read_to_string(&arq) {
@@ -247,6 +260,120 @@ pub fn ler_chave_api(cfg: &ConfigApp, caminhos: &CaminhosApp) -> Option<ChaveApi
         }
     }
     None
+}
+
+/// Consulta se o inicio automatico com o sistema esta configurado no SO atual.
+#[must_use]
+pub fn autostart_ativo() -> bool {
+    if cfg!(target_os = "linux") {
+        let Some(cfg_dir) = dirs::config_dir() else {
+            return false;
+        };
+        return cfg_dir
+            .join("autostart")
+            .join("infinitydisk.desktop")
+            .exists();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        return std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "InfinityDisk",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
+    let cfg_dir = dirs::config_dir()
+        .ok_or_else(|| "Diretorio de configuracao do usuario indisponivel.".to_string())?;
+    let dir = cfg_dir.join("autostart");
+    let arquivo = dir.join("infinitydisk.desktop");
+    if !ativo {
+        if arquivo.exists() {
+            fs::remove_file(&arquivo).map_err(|e| format!("Falha ao remover autostart: {e}"))?;
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Falha ao criar pasta autostart: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Falha ao localizar executavel: {e}"))?;
+    let conteudo = format!(
+        "[Desktop Entry]\nType=Application\nName=InfinityDisk\nComment=Telegram como HD ilimitado\nExec=\"{}\" --oculto\nIcon=app.infinitydisk\nStartupWMClass=app.infinitydisk\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exe.display()
+    );
+    fs::write(&arquivo, conteudo).map_err(|e| format!("Falha ao gravar autostart: {e}"))
+}
+
+#[cfg(windows)]
+fn configurar_autostart_os(ativo: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if !ativo {
+        let _ = std::process::Command::new("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "InfinityDisk",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        return Ok(());
+    }
+    let exe = std::env::var("PORTABLE_EXECUTABLE_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .ok_or_else(|| "Falha ao localizar executavel.".to_string())?;
+    let valor = format!("\"{exe}\" --oculto");
+    let status = std::process::Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "InfinityDisk",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &valor,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Falha ao configurar registro de autostart: {e}"))?;
+    if !status.success() {
+        return Err("Nao foi possivel gravar inicio automatico no Windows.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn configurar_autostart_os(_ativo: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Configura ou remove o inicio automatico com o sistema operacional (Linux XDG autostart / Windows Run).
+///
+/// # Errors
+/// Retorna erro se nao conseguir criar/remover a entrada do SO.
+pub fn configurar_autostart(ativo: bool) -> Result<(), String> {
+    configurar_autostart_os(ativo)
 }
 
 fn chave_local(caminho: &Path) -> Result<[u8; TAM_CHAVE_LOCAL], String> {

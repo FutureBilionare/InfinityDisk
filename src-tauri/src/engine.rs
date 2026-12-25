@@ -3,10 +3,10 @@
 
 use crate::cifra::{self, Cofre};
 use crate::config::{
-    carregar_config, ler_chave_api, registrar_log, salvar_config, CaminhosApp, CanalConfig,
-    ConfigApp,
+    autostart_ativo, carregar_config, configurar_autostart, ler_chave_api, registrar_log,
+    salvar_config, CaminhosApp, CanalConfig, ConfigApp,
 };
-use crate::index_store::{ChatRef, EstatisticasIndice, IndexStore, IndiceJson, Parte};
+use crate::index_store::{base_of, ChatRef, EstatisticasIndice, IndexStore, IndiceJson, Parte};
 use crate::mount::{
     free_letters, instalar_winfsp, limpar_cache_antigo, mount_padrao_linux, winfsp_installed,
     ModoMontagem, Mounter, OpcoesMontagem,
@@ -18,7 +18,7 @@ use crate::telegram::{
 };
 use crate::updater::{self, InfoAtualizacao};
 use crate::webdav::{AtividadeTransferencia, DriveContext, DriveServer, EventoDrive};
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -263,9 +263,47 @@ pub struct Engine {
     pub indice: Arc<AsyncMutex<IndexStore>>,
     pub cifrar_envios: Arc<AtomicBool>,
     pub sync_cancel: Arc<AtomicBool>,
+    login_lock: AsyncMutex<()>,
     op_serial: AsyncMutex<()>,
     sync_lock: AsyncMutex<()>,
     rt: AsyncMutex<EngineRuntime>,
+}
+
+/// Snapshot leve de campos de `EngineRuntime` usados para montar `SyncInfo` sem aninhar locks.
+struct SyncRuntimeSnap {
+    sync_rodando: bool,
+    sync_progresso: Option<ProgressoSync>,
+    ultima_busca: Option<u64>,
+    ultima_auto: Option<u64>,
+    inicio_timers: Option<u64>,
+    auto: bool,
+    modo: String,
+    intervalo_min: u32,
+    horario: String,
+}
+
+impl SyncRuntimeSnap {
+    fn de(rt: &EngineRuntime) -> Self {
+        Self {
+            sync_rodando: rt.sync_rodando,
+            sync_progresso: rt.sync_progresso.clone(),
+            ultima_busca: rt.ultima_busca,
+            ultima_auto: rt.ultima_auto,
+            inicio_timers: rt.inicio_timers,
+            auto: rt.config.sync_auto.unwrap_or(true),
+            modo: if rt.config.sync_modo.as_deref() == Some("horario") {
+                "horario".to_string()
+            } else {
+                "intervalo".to_string()
+            },
+            intervalo_min: rt.config.intervalo_sync_min(),
+            horario: rt
+                .config
+                .sync_horario
+                .clone()
+                .unwrap_or_else(|| "03:00".to_string()),
+        }
+    }
 }
 
 fn agora_ms() -> u64 {
@@ -337,6 +375,7 @@ impl Engine {
             indice: Arc::new(AsyncMutex::new(indice)),
             cifrar_envios,
             sync_cancel: Arc::new(AtomicBool::new(false)),
+            login_lock: AsyncMutex::new(()),
             op_serial: AsyncMutex::new(()),
             sync_lock: AsyncMutex::new(()),
             rt: AsyncMutex::new(EngineRuntime {
@@ -401,15 +440,17 @@ impl Engine {
         }
     }
 
-    /// Monta o estado completo esperado por `renderer/app.js`.
+    /// Monta o estado completo esperado por `renderer/app.js` sem nunca aninhar locks `indice`/`rt`.
     pub async fn estado(&self) -> EstadoRenderer {
+        let snap = {
+            let rt = self.rt.lock().await;
+            SyncRuntimeSnap::de(&rt)
+        };
         let (stats, cofre_existe, sync_info) = {
             let idx = self.indice.lock().await;
             let st = idx.stats();
             let cofre_ok = idx.meta.get("cifra").is_some_and(Value::is_object);
-            let rt = self.rt.lock().await;
-            let sy = montar_sync_info(&idx, &rt);
-            drop(rt);
+            let sy = montar_sync_info(&idx, &snap);
             (st, cofre_ok, sy)
         };
         let rt = self.rt.lock().await;
@@ -478,7 +519,24 @@ impl Engine {
         self: &Arc<Self>,
         sessao: Option<String>,
     ) -> Result<bool, String> {
-        let tg = self.criar_cliente_tg(sessao).await?;
+        let tg = {
+            let _lg = self.login_lock.lock().await;
+            match self.criar_cliente_tg(sessao).await {
+                Ok(t) => t,
+                Err(e) if e.starts_with("Sessao salva invalida:") => {
+                    self.log("Sessao salva de versao anterior (Electron) precisa de novo login.")
+                        .await;
+                    let mut rt = self.rt.lock().await;
+                    rt.config.session = None;
+                    rt.status = StatusApp::Desconectado;
+                    drop(rt);
+                    let _ = self.salvar_config_atual().await;
+                    self.emitir_estado().await;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !tg.sessao_valida().await? {
             self.log("O Telegram encerrou esta sessao. Entre de novo.")
                 .await;
@@ -578,28 +636,39 @@ impl Engine {
         }
     }
 
-    /// Inicia o fluxo de login por QR Code em segundo plano.
+    /// Inicia o fluxo de login por QR Code em segundo plano (serializado contra corridas no `SenderPoolRunner`).
     ///
     /// # Errors
     /// Retorna erro se a chave da API nao estiver configurada.
     pub async fn start_qr(self: &Arc<Self>) -> Result<bool, String> {
-        {
-            let rt = self.rt.lock().await;
-            if rt.qr_cancel.is_some() || matches!(rt.status, StatusApp::Reconectando { .. }) {
-                return Ok(true);
-            }
-        }
-        let tg = self.criar_cliente_tg(None).await?;
+        let _lg = self.login_lock.lock().await;
         let cancelado = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         {
             let mut rt = self.rt.lock().await;
+            if rt.qr_cancel.is_some()
+                || matches!(
+                    rt.status,
+                    StatusApp::Reconectando { .. } | StatusApp::Conectado | StatusApp::Montado
+                )
+            {
+                return Ok(true);
+            }
             rt.qr_cancel = Some((Arc::clone(&cancelado), Arc::clone(&cancel_notify)));
             rt.status = StatusApp::AguardandoQr {
                 data_url: String::new(),
                 expires: 0,
             };
         }
+        let tg = match self.criar_cliente_tg(None).await {
+            Ok(t) => t,
+            Err(e) => {
+                let mut rt = self.rt.lock().await;
+                rt.qr_cancel = None;
+                rt.status = StatusApp::Desconectado;
+                return Err(e);
+            }
+        };
         self.emitir_estado().await;
         let engine = Arc::clone(self);
         tokio::spawn(async move {
@@ -645,6 +714,7 @@ impl Engine {
     /// Retorna erro se o numero for invalido ou o Telegram rejeitar.
     pub async fn send_code(&self, phone: &str) -> Result<Value, String> {
         let normalizado = crate::telegram::normaliza_telefone(phone)?;
+        let _lg = self.login_lock.lock().await;
         self.cancel_qr().await;
         let tg = self.criar_cliente_tg(None).await?;
         let via_app = tg.send_code(&normalizado).await?;
@@ -745,6 +815,11 @@ impl Engine {
         self.garantir_inbox_usuario().await;
         self.iniciar_webdav().await?;
         self.emitir_estado().await;
+        let eng_pastas = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = eng_pastas.ciclo_pastas_rapido().await;
+        });
         if auto_mount {
             let eng = Arc::clone(self);
             tokio::spawn(async move {
@@ -823,15 +898,7 @@ impl Engine {
         let Some(storage) = self.rt.lock().await.storage.clone() else {
             return;
         };
-        let res = {
-            let mut idx = self.indice.lock().await;
-            let r = pastas::garantir_pasta_inbox(&storage, &mut idx).await;
-            if r.is_ok() {
-                let _ = idx.save_now();
-            }
-            r
-        };
-        match res {
+        match pastas::garantir_pasta_inbox_lock_safe(&storage, &self.indice).await {
             Ok((ent, true)) => {
                 self.rt.lock().await.indice_sujo = true;
                 self.log(format!(
@@ -916,6 +983,30 @@ impl Engine {
         &self,
         letter_opt: Option<String>,
     ) -> Result<Option<(OpcoesMontagem, Option<PathBuf>, PathBuf)>, String> {
+        let escolhido_win = if !cfg!(target_os = "linux")
+            && letter_opt.as_deref().map(str::trim).is_none_or(str::is_empty)
+        {
+            let pref = self
+                .rt
+                .lock()
+                .await
+                .config
+                .letter
+                .clone()
+                .unwrap_or_else(letra_padrao);
+            let livres = free_letters(None).await;
+            if !livres.contains(&pref) && !livres.is_empty() {
+                livres
+                    .iter()
+                    .find(|l| l.as_str() == "T")
+                    .or_else(|| livres.last())
+                    .cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut rt = self.rt.lock().await;
         if rt.mounter.letter.is_some() {
             return Ok(None);
@@ -925,7 +1016,10 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| "Conecte ao Telegram primeiro.".to_string())?
             .port;
-        if let Some(l) = letter_opt.filter(|s| !s.trim().is_empty()) {
+        if let Some(l) = letter_opt
+            .filter(|s| !s.trim().is_empty())
+            .or(escolhido_win)
+        {
             rt.config.letter = Some(l);
         }
         let opts = OpcoesMontagem {
@@ -952,6 +1046,7 @@ impl Engine {
         else {
             return Ok(self.estado().await);
         };
+        let com_cache = opts.com_cache;
         let _ = self.salvar_config_atual().await;
         let mut mounter_tmp = Mounter::novo(rclone_hint, cache_dir.clone());
         let (mode, mounted_letter) = mounter_tmp.mount(opts).await?;
@@ -960,7 +1055,14 @@ impl Engine {
             rt.mounter = mounter_tmp;
             rt.status = StatusApp::Montado;
         }
-        let resumo = limpar_cache_antigo(&cache_dir, None);
+        let cache_clean = cache_dir.clone();
+        let em_uso = mode == ModoMontagem::Rclone && com_cache;
+        let resumo = tokio::task::spawn_blocking(move || {
+            let manter = em_uso.then(|| pasta_vfs_mais_recente(&cache_clean)).flatten();
+            limpar_cache_antigo(&cache_clean, manter.as_deref())
+        })
+        .await
+        .unwrap_or_default();
         if resumo.apagados > 0 {
             self.log(format!(
                 "Cache antigo limpo: {} pasta(s) ({} bytes).",
@@ -1160,8 +1262,8 @@ impl Engine {
             if let Some(s) = salvas.and_then(|m| m.get(&c.key)) {
                 c.sync.on = s.get("on").and_then(Value::as_bool).unwrap_or(false);
                 c.sync.ja_sincronizada = s.get("lastId").and_then(Value::as_i64).unwrap_or(0) > 0;
-            } else if salvas.is_none() {
-                c.sync.on = c.kind == "salvas" || c.acesso.criador;
+            } else {
+                c.sync.on = false;
             }
             saida.push(c);
         }
@@ -1195,13 +1297,16 @@ impl Engine {
             }
         }
         self.salvar_config_atual().await?;
+        let snap = {
+            let mut rt = self.rt.lock().await;
+            rt.indice_sujo = true;
+            SyncRuntimeSnap::de(&rt)
+        };
         let sync_info = {
             let mut idx = self.indice.lock().await;
             atualizar_chats_sync_meta(&mut idx, &payload.conversas);
             let _ = idx.save_now();
-            let mut rt = self.rt.lock().await;
-            rt.indice_sujo = true;
-            montar_sync_info(&idx, &rt)
+            montar_sync_info(&idx, &snap)
         };
         self.emitir_estado().await;
         Ok(sync_info)
@@ -1259,31 +1364,49 @@ impl Engine {
             chats.len()
         ))
         .await;
-        let mut idx_clone = self.indice.lock().await.clone();
-        let n = sync::importar_conversas(
-            storage,
-            &mut idx_clone,
-            &mut chats,
-            &self.sync_cancel,
-            |_| {},
-        )
-        .await?;
+        let lotes = sync::buscar_midias_paralelo(storage, &chats, &self.sync_cancel).await?;
+        let mut total = 0usize;
+        for (idx_c, msgs) in lotes {
+            if self.sync_cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(conv) = chats.get_mut(idx_c) else {
+                continue;
+            };
+            let vistos = msgs.len();
+            self.rt.lock().await.sync_progresso = Some(ProgressoSync {
+                conversa: conv.title.clone(),
+                novos: 0,
+                vistos,
+            });
+            self.emitir_estado().await;
+            let novos = {
+                let mut idx = self.indice.lock().await;
+                sync::aplicar_lote_conversa(&mut idx, conv, msgs, &self.sync_cancel, |_| {})?
+            };
+            total += novos;
+            self.rt.lock().await.sync_progresso = Some(ProgressoSync {
+                conversa: conv.title.clone(),
+                novos,
+                vistos,
+            });
+            self.emitir_estado().await;
+        }
         {
             let mut idx = self.indice.lock().await;
-            *idx = idx_clone;
             gravar_chats_marcados(&mut idx, &chats);
             marcar_ultimo_sync(&mut idx);
             let _ = idx.save_now();
         }
         self.rt.lock().await.indice_sujo = true;
         self.log(format!(
-            "Sincronizacao concluida: {n} arquivo(s) novo(s) na raiz da unidade."
+            "Sincronizacao concluida: {total} arquivo(s) novo(s) na raiz da unidade."
         ))
         .await;
-        Ok(n)
+        Ok(total)
     }
 
-    /// Ciclo rapido de pastas-canais: processa pendentes, detecta canais e importa em paralelo.
+    /// Ciclo rapido de pastas-canais sem segurar lock de `IndexStore` durante chamadas de rede.
     ///
     /// # Errors
     /// Retorna erro se a comunicacao com o Telegram falhar.
@@ -1297,30 +1420,30 @@ impl Engine {
             let pend: Vec<String> = rt.pendentes_pastas.drain().collect();
             (st, pend)
         };
-        let mut idx = self.indice.lock().await;
         for top in pendentes {
-            if pastas::eh_pasta_sync(&idx, &top) {
+            let ignorar = pastas::eh_pasta_oculta_sistema(&top) || {
+                let idx = self.indice.lock().await;
+                pastas::eh_pasta_sync(&idx, &top)
+            };
+            if ignorar {
                 continue;
             }
             if let Ok(Some(canal)) =
-                pastas::canal_para(&storage, &mut idx, &format!("{top}/_")).await
+                pastas::canal_para_lock_safe(&storage, &self.indice, &format!("{top}/_")).await
             {
                 if let Ok((_mov, antigos)) =
-                    pastas::realocar(&storage, &mut idx, &top, &canal).await
+                    pastas::realocar_lock_safe(&storage, &self.indice, &top, &canal).await
                 {
                     if !antigos.is_empty() {
-                        drop(idx);
                         self.apagar_partes_orfas(antigos).await;
-                        idx = self.indice.lock().await;
                     }
                 }
             }
         }
-        let evs = pastas::detectar(&storage, &mut idx).await?;
-        let (novos, logs_imp) = pastas::importar(&storage, &mut idx).await?;
+        let evs = pastas::detectar_lock_safe(&storage, &self.indice).await?;
+        let (novos, logs_imp) = pastas::importar_lock_safe(&storage, &self.indice).await?;
         if !evs.is_empty() || novos > 0 {
-            let _ = idx.save_now();
-            drop(idx);
+            let _ = self.indice.lock().await.save_now();
             self.rt.lock().await.indice_sujo = true;
             for l in evs.into_iter().chain(logs_imp) {
                 self.log(l).await;
@@ -1338,14 +1461,11 @@ impl Engine {
         let Some(storage) = self.rt.lock().await.storage.clone() else {
             return Ok(());
         };
-        let (orfas, logs) = {
-            let mut idx = self.indice.lock().await;
-            let res = pastas::verificar_apagados(&storage, &mut idx).await?;
-            if !res.1.is_empty() {
-                let _ = idx.save_now();
-            }
-            res
-        };
+        let (orfas, logs) = pastas::verificar_apagados_lock_safe(&storage, &self.indice).await?;
+        if !logs.is_empty() {
+            let _ = self.indice.lock().await.save_now();
+            self.rt.lock().await.indice_sujo = true;
+        }
         if !orfas.is_empty() {
             self.apagar_partes_orfas(orfas).await;
         }
@@ -1367,13 +1487,16 @@ impl Engine {
     /// # Errors
     /// Retorna erro se a pasta nao existir ou tiver sido apagada no Telegram.
     pub async fn reativar_pasta(&self, chave: &str) -> Result<SyncInfo, String> {
+        let snap = {
+            let mut rt = self.rt.lock().await;
+            rt.indice_sujo = true;
+            SyncRuntimeSnap::de(&rt)
+        };
         let (ent, sync_info) = {
             let mut idx = self.indice.lock().await;
             let ent = pastas::reativar(&mut idx, chave)?;
             let _ = idx.save_now();
-            let mut rt = self.rt.lock().await;
-            rt.indice_sujo = true;
-            (ent, montar_sync_info(&idx, &rt))
+            (ent, montar_sync_info(&idx, &snap))
         };
         self.log(format!(
             "Pasta {} de volta na unidade (canal \"{}\").",
@@ -1399,14 +1522,17 @@ impl Engine {
             .storage
             .clone()
             .ok_or_else(|| "Conecte ao Telegram primeiro.".to_string())?;
-        let (ent, restos, sync_info) = {
-            let mut idx = self.indice.lock().await;
-            let (ent, restos) =
-                pastas::apagar_pasta(&storage, &mut idx, chave, apagar_no_telegram).await?;
-            let _ = idx.save_now();
+        let (ent, restos) =
+            pastas::apagar_pasta_lock_safe(&storage, &self.indice, chave, apagar_no_telegram)
+                .await?;
+        let snap = {
             let mut rt = self.rt.lock().await;
             rt.indice_sujo = true;
-            (ent, restos, montar_sync_info(&idx, &rt))
+            SyncRuntimeSnap::de(&rt)
+        };
+        let sync_info = {
+            let idx = self.indice.lock().await;
+            montar_sync_info(&idx, &snap)
         };
         if !restos.is_empty() {
             self.apagar_partes_orfas(restos).await;
@@ -1435,6 +1561,32 @@ impl Engine {
         pastas::listar_arquivos_pasta(&idx, chave)
     }
 
+    /// Obtem miniatura em data URL de um arquivo de imagem no indice (lazy, cacheada, semaforo 4).
+    ///
+    /// # Errors
+    /// Retorna erro se nao estiver conectado ou se a leitura falhar.
+    pub async fn obter_miniatura(&self, caminho: &str) -> Result<Option<String>, String> {
+        let storage = self
+            .rt
+            .lock()
+            .await
+            .storage
+            .clone()
+            .ok_or_else(|| "Conecte ao Telegram primeiro.".to_string())?;
+        let parte_opt = {
+            let idx = self.indice.lock().await;
+            idx.get(caminho)
+                .and_then(|n| n.parts.as_ref())
+                .and_then(|pts| pts.first().cloned())
+        };
+        let Some(parte) = parte_opt else {
+            return Ok(None);
+        };
+        storage
+            .obter_miniatura_data_url(&parte, &base_of(caminho))
+            .await
+    }
+
     /// Apaga em lote os arquivos selecionados do indice local e do Telegram (`deleteMessages`).
     ///
     /// # Errors
@@ -1447,13 +1599,16 @@ impl Engine {
             .storage
             .clone()
             .ok_or_else(|| "Conecte ao Telegram primeiro.".to_string())?;
-        let (res, sync_info): (ResultadoApagarBulk, SyncInfo) = {
-            let mut idx = self.indice.lock().await;
-            let r = pastas::apagar_arquivos_bulk(&storage, &mut idx, caminhos).await?;
-            let _ = idx.save_now();
+        let res: ResultadoApagarBulk =
+            pastas::apagar_arquivos_bulk_lock_safe(&storage, &self.indice, caminhos).await?;
+        let snap = {
             let mut rt = self.rt.lock().await;
             rt.indice_sujo = true;
-            (r, montar_sync_info(&idx, &rt))
+            SyncRuntimeSnap::de(&rt)
+        };
+        let sync_info = {
+            let idx = self.indice.lock().await;
+            montar_sync_info(&idx, &snap)
         };
         self.log(format!(
             "Exclusao em lote: {} arquivo(s) removido(s), {} mensagem(ns) apagada(s) no Telegram.",
@@ -1598,7 +1753,7 @@ impl Engine {
         OpcoesRenderer {
             inicio: FlagsInicioOpcoes {
                 auto_mount: rt.config.auto_mount.unwrap_or(true),
-                auto_start: rt.config.auto_start.unwrap_or(false),
+                auto_start: rt.config.auto_start.unwrap_or_else(autostart_ativo),
                 miniaturas: rt.config.miniaturas.unwrap_or(true),
             },
             cache_size_gb: rt.config.cache_size_gb.unwrap_or(10),
@@ -1618,11 +1773,12 @@ impl Engine {
         }
     }
 
-    /// Salva opcoes de montagem/cache e remonta se necessario.
+    /// Salva opcoes de montagem/cache/autostart e remonta se necessario.
     ///
     /// # Errors
-    /// Retorna erro se falhar ao criar pasta de cache ou gravar configuracao.
+    /// Retorna erro se falhar ao criar pasta de cache, configurar autostart ou gravar configuracao.
     pub async fn salvar_opcoes(&self, o: SalvarOpcoesPayload) -> Result<Value, String> {
+        let auto_start_opt = o.auto_start;
         let (remontar, ocupado, letra_atual) = {
             let mut rt = self.rt.lock().await;
             let mudou = aplicar_opcoes_em_runtime(&mut rt, &self.caminhos, &o)?;
@@ -1636,6 +1792,12 @@ impl Engine {
                 rt.mounter.letter.clone(),
             )
         };
+        if let Some(v) = auto_start_opt {
+            if let Err(e) = configurar_autostart(v) {
+                self.log(format!("Aviso ao configurar autostart no SO: {e}"))
+                    .await;
+            }
+        }
         self.salvar_config_atual().await?;
         self.emitir_estado().await;
         if remontar {
@@ -1682,24 +1844,16 @@ impl Engine {
         self.emitir_estado().await;
     }
 
-    /// Tique periodico chamado pelo scheduler de fundo (backup debounced, mudancas, sync auto, pastas, mount health).
+    /// Tique periodico chamado pelo scheduler de fundo sem aninhar locks `rt`/`indice`.
     pub async fn tick_fundo(self: &Arc<Self>, contador_min: u64) {
-        let (logado, sujo, auto_vencido, morreu_mount) = {
+        let (logado, sujo, morreu_mount, snap) = {
             let mut rt = self.rt.lock().await;
             let logado = matches!(rt.status, StatusApp::Conectado | StatusApp::Montado);
             let morreu = matches!(rt.status, StatusApp::Montado) && !rt.mounter.verificar_vivo();
             if morreu {
                 rt.status = StatusApp::Conectado;
             }
-            let sujo = rt.indice_sujo;
-            let idx = self.indice.lock().await;
-            let sy = montar_sync_info(&idx, &rt);
-            drop(idx);
-            let auto_ok = logado
-                && !rt.sync_rodando
-                && sy.marcadas > 0
-                && sy.proxima.is_some_and(|p| agora_ms() >= p);
-            (logado, sujo, auto_ok, morreu)
+            (logado, rt.indice_sujo, morreu, SyncRuntimeSnap::de(&rt))
         };
         if morreu_mount {
             self.log("A unidade foi desmontada inesperadamente.").await;
@@ -1707,6 +1861,11 @@ impl Engine {
         if !logado {
             return;
         }
+        let auto_vencido = {
+            let idx = self.indice.lock().await;
+            let sy = montar_sync_info(&idx, &snap);
+            !snap.sync_rodando && sy.marcadas > 0 && sy.proxima.is_some_and(|p| agora_ms() >= p)
+        };
         if sujo {
             let _ = self.backup_now().await;
         } else {
@@ -1768,7 +1927,50 @@ impl Engine {
     }
 }
 
-fn montar_sync_info(idx: &IndexStore, rt: &EngineRuntime) -> SyncInfo {
+fn pasta_vfs_mais_recente(cache_dir: &Path) -> Option<String> {
+    let dir = cache_dir.join("vfs");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut melhor: Option<(SystemTime, String)> = None;
+    for ent in entries.flatten().take(200) {
+        let Ok(md) = ent.metadata() else {
+            continue;
+        };
+        let Ok(modif) = md.modified() else {
+            continue;
+        };
+        let nome = ent.file_name().to_string_lossy().to_string();
+        if melhor.as_ref().is_none_or(|(t, _)| modif > *t) {
+            melhor = Some((modif, nome));
+        }
+    }
+    melhor.map(|(_, n)| n)
+}
+
+fn calcular_proxima_sync_horario(horario: &str, base_ultimo: u64, agora: u64) -> u64 {
+    let mut partes = horario.split(':');
+    let h: u32 = partes
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3)
+        .min(23);
+    let m: u32 = partes
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(59);
+    let hoje = Local::now().date_naive();
+    let alvo_dt = hoje
+        .and_hms_opt(h, m, 0)
+        .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
+        .map_or(agora, |dt| u64::try_from(dt.timestamp_millis()).unwrap_or(agora));
+    if base_ultimo >= alvo_dt || agora.saturating_sub(alvo_dt) > 6 * 3600 * 1000 {
+        alvo_dt.saturating_add(24 * 3600 * 1000)
+    } else {
+        alvo_dt
+    }
+}
+
+fn montar_sync_info(idx: &IndexStore, rt: &SyncRuntimeSnap) -> SyncInfo {
     let sy = idx.meta.get("sync");
     let ultimo = sy.and_then(|s| s.get("ultimo")).and_then(Value::as_u64);
     let marcadas = sy
@@ -1779,23 +1981,19 @@ fn montar_sync_info(idx: &IndexStore, rt: &EngineRuntime) -> SyncInfo {
                 .filter(|c| c.get("on").and_then(Value::as_bool).unwrap_or(false))
                 .count()
         });
-    let auto = rt.config.sync_auto.unwrap_or(true);
-    let modo = if rt.config.sync_modo.as_deref() == Some("horario") {
-        "horario".to_string()
-    } else {
-        "intervalo".to_string()
-    };
-    let intervalo_min = rt.config.intervalo_sync_min();
-    let horario = rt
-        .config
-        .sync_horario
-        .clone()
-        .unwrap_or_else(|| "03:00".to_string());
-    let proxima = if auto {
+    let proxima = if rt.auto {
         let base_ultimo = rt.ultima_auto.or(ultimo).unwrap_or(0);
-        let espera = base_ultimo.saturating_add(u64::from(intervalo_min) * 60 * 1000);
-        let min_inicio = rt.inicio_timers.unwrap_or(0).saturating_add(20_000);
-        Some(espera.max(min_inicio))
+        if rt.modo == "horario" {
+            Some(calcular_proxima_sync_horario(
+                &rt.horario,
+                base_ultimo,
+                agora_ms(),
+            ))
+        } else {
+            let espera = base_ultimo.saturating_add(u64::from(rt.intervalo_min) * 60 * 1000);
+            let min_inicio = rt.inicio_timers.unwrap_or(0).saturating_add(20_000);
+            Some(espera.max(min_inicio))
+        }
     } else {
         None
     };
@@ -1804,11 +2002,11 @@ fn montar_sync_info(idx: &IndexStore, rt: &EngineRuntime) -> SyncInfo {
         progresso: rt.sync_progresso.clone(),
         ultimo,
         marcadas,
-        auto,
+        auto: rt.auto,
         ultima_busca: rt.ultima_busca,
-        modo,
-        intervalo_min,
-        horario,
+        modo: rt.modo.clone(),
+        intervalo_min: rt.intervalo_min,
+        horario: rt.horario.clone(),
         proxima,
         pastas: pastas::lista(idx),
     }
@@ -2111,6 +2309,34 @@ mod tests {
         assert_eq!(opc.cache_size_gb, 500);
         assert_eq!(opc.modo_envio, "cache");
         assert_eq!(opc.cache_previas_mb, 512);
+
+        // Conversas novas nao vem pre-marcadas automaticamente (usuario escolhe manualmente).
+        let convs_mem = vec![crate::telegram::ConversaTg {
+            key: "self".to_string(),
+            title: "Mensagens Salvas".to_string(),
+            kind: "salvas".to_string(),
+            chat_ref: ChatRef {
+                kind: "self".to_string(),
+                id: None,
+                hash: None,
+            },
+            acesso: crate::telegram::FlagsAcesso {
+                criador: true,
+                admin: true,
+                privado: true,
+            },
+            sync: crate::telegram::FlagsSync::default(),
+        }];
+        if let Some(StorageBackend::Memoria(ref m)) = eng.rt.lock().await.storage {
+            m.definir_conversas(convs_mem);
+        }
+        let listadas = eng.listar_conversas().await?;
+        assert_eq!(listadas.len(), 1);
+        assert!(!listadas[0].sync.on);
+
+        // Agenda por horario fixo calcula timestamp valido futuro.
+        let prox = calcular_proxima_sync_horario("03:30", agora_ms(), agora_ms());
+        assert!(prox > agora_ms());
 
         // Shutdown limpo.
         eng.shutdown().await;

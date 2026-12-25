@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "infinitydisk"
-version = "0.10.1"
+version = "0.10.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -2132,6 +2132,7 @@ dependencies = [
  "percent-encoding",
  "qrcode",
  "rand",
+ "reqwest",
  "scrypt",
  "serde",
  "serde_json",

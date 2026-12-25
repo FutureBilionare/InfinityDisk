@@ -397,112 +397,159 @@ fn ensure_windows_installer_dirs_em(system_root: &Path) -> Result<Vec<PathBuf>, 
     Ok(criados)
 }
 
+#[cfg(windows)]
+fn ocultar_janela_win(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn ocultar_janela_win(_cmd: &mut Command) {}
+
 async fn is_windows_admin() -> bool {
     if !cfg!(windows) {
         return false;
     }
-    Command::new("net")
-        .arg("session")
+    let script = "$id=[Security.Principal.WindowsIdentity]::GetCurrent(); $pr=New-Object Security.Principal.WindowsPrincipal($id); if($pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){exit 0} exit 1";
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::null());
+    ocultar_janela_win(&mut cmd);
+    cmd.status().await.is_ok_and(|s| s.success())
 }
 
-fn montar_script_elevado_winfsp(msi_opt: Option<&Path>, system_root: &Path) -> String {
+/// Decodifica log do `msiexec` (UTF-16LE ou UTF-8) e extrai as ultimas linhas de erro real.
+#[must_use]
+pub fn ler_detalhe_log_msi(log_path: &Path) -> String {
+    let Ok(raw) = fs::read(log_path) else {
+        return String::new();
+    };
+    let txt = if raw.len() >= 2 && raw[0] == 0xff && raw[1] == 0xfe {
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    let hits: Vec<String> = txt
+        .lines()
+        .filter(|l| {
+            let b = l.to_ascii_lowercase();
+            (b.contains("msi (s)") && b.contains("error "))
+                || b.contains("installation failed")
+                || b.contains("return value 3")
+                || b.contains("erro ")
+        })
+        .map(|l| l.trim().chars().take(180).collect())
+        .collect();
+    let ini = hits.len().saturating_sub(2);
+    hits[ini..].join(" | ")
+}
+
+fn montar_script_elevado_winfsp(
+    msi_path: &Path,
+    log_path: &Path,
+    system_root: &Path,
+) -> String {
     let criar_dirs: Vec<String> = windows_installer_dirs(system_root)
         .into_iter()
         .map(|d| {
             let esc = d.to_string_lossy().replace('\'', "''");
-            format!("New-Item -ItemType Directory -Force -Path '{esc}' | Out-Null")
+            format!("if(-not(Test-Path '{esc}')){{New-Item -ItemType Directory -Force -Path '{esc}'|Out-Null}}")
         })
         .collect();
+    let msiexec = system_root
+        .join("System32")
+        .join("msiexec.exe")
+        .to_string_lossy()
+        .replace('\'', "''");
+    let msi_esc = msi_path.to_string_lossy().replace('\'', "''");
+    let log_esc = log_path.to_string_lossy().replace('\'', "''");
     let prefixo = criar_dirs.join("; ");
-    if let Some(msi) = msi_opt {
-        let msi_esc = msi.to_string_lossy().replace('\'', "''");
-        format!(
-            "{prefixo}; Start-Process msiexec.exe -Wait -ArgumentList '/i','\"{msi_esc}\"','/passive','/norestart'"
-        )
-    } else {
-        format!(
-            "{prefixo}; Start-Process winget.exe -Wait -ArgumentList 'install','--id','WinFsp.WinFsp','-e','--silent','--accept-package-agreements','--accept-source-agreements'"
-        )
-    }
+    format!(
+        "try {{ {prefixo}; $p = Start-Process -FilePath '{msiexec}' -ArgumentList @('/i','\"{msi_esc}\"','/passive','/norestart','/l*v','\"{log_esc}\"') -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ if ($_.Exception.NativeErrorCode) {{ exit $_.Exception.NativeErrorCode }} exit 1223 }}"
+    )
 }
 
-async fn instalar_winfsp_como_admin(
-    rclone_hint: Option<&Path>,
-    msi_opt: Option<&Path>,
+async fn executar_msi_winfsp(
+    msi_path: &Path,
+    log_path: &Path,
     system_root: &Path,
-) -> bool {
-    let _ = ensure_windows_installer_dirs();
-    if let Some(msi) = msi_opt {
+    elevated: bool,
+) -> i32 {
+    if elevated {
         let msiexec = system_root.join("System32").join("msiexec.exe");
-        let _ = Command::new(msiexec)
-            .args(["/i", &msi.to_string_lossy(), "/passive", "/norestart"])
+        return Command::new(msiexec)
+            .args([
+                "/i",
+                &msi_path.to_string_lossy(),
+                "/passive",
+                "/norestart",
+                "/l*v",
+                &log_path.to_string_lossy(),
+            ])
             .status()
-            .await;
-        if winfsp_installed(rclone_hint) {
-            return true;
-        }
+            .await
+            .ok()
+            .and_then(|s| s.code())
+            .unwrap_or(-1);
     }
-    let _ = Command::new("winget.exe")
+    let script = montar_script_elevado_winfsp(msi_path, log_path, system_root);
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        &script,
+    ]);
+    ocultar_janela_win(&mut cmd);
+    cmd.status()
+        .await
+        .ok()
+        .and_then(|s| s.code())
+        .unwrap_or(-1)
+}
+
+async fn executar_winget_winfsp() -> i32 {
+    Command::new("winget.exe")
         .args([
             "install",
             "--id",
             "WinFsp.WinFsp",
             "-e",
-            "--silent",
             "--accept-package-agreements",
             "--accept-source-agreements",
         ])
         .status()
-        .await;
-    winfsp_installed(rclone_hint)
+        .await
+        .ok()
+        .and_then(|s| s.code())
+        .unwrap_or(-1)
 }
 
-async fn instalar_winfsp_elevado(
-    rclone_hint: Option<&Path>,
-    msi_opt: Option<&Path>,
-    system_root: &Path,
-) -> bool {
-    let _ = ensure_windows_installer_dirs();
-    for alvo in [msi_opt, None] {
-        let inner = montar_script_elevado_winfsp(alvo, system_root).replace('\'', "''");
-        let cmd = format!(
-            "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','{inner}'"
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
-            .status()
-            .await;
-        if winfsp_installed(rclone_hint) {
-            return true;
-        }
-        if alvo.is_none() {
-            break;
-        }
-    }
-    false
-}
-
-/// Instala o `WinFsp` no Windows: garante diretorios MSI (corrige erro 2203/1603),
-/// roda `msiexec.exe` direto se ja for Administrador ou elevado via `-Verb RunAs` + fallback `winget`.
+/// Instala o `WinFsp` no Windows: garante diretorios MSI (corrige erro 2203/1603 em KernelOS),
+/// copia o MSI para `%TEMP%`, roda `msiexec.exe` direto se ja for Admin ou via `-Verb RunAs`,
+/// captura erro real do log MSI e usa fallback `winget` se nao foi cancelado pelo usuario (`1223`).
 /// No Linux apenas confirma se `fusermount3` + `rclone` estao disponiveis.
 ///
 /// # Errors
-/// Retorna erro se a instalacao falhar ou se o usuario recusar o UAC.
+/// Retorna erro detalhado se a instalacao falhar ou se o usuario recusar o UAC.
 pub async fn instalar_winfsp(
     rclone_hint: Option<&Path>,
     winfsp_msi: Option<&Path>,
 ) -> Result<bool, String> {
     if cfg!(target_os = "linux") {
-        if winfsp_installed(rclone_hint) {
-            return Ok(true);
-        }
-        return Err("Instale rclone e fuse3 no Linux: sudo apt install rclone fuse3".to_string());
+        return winfsp_installed(rclone_hint).then_some(true).ok_or_else(|| {
+            "Instale rclone e fuse3 no Linux: sudo apt install rclone fuse3".to_string()
+        });
     }
     if winfsp_installed(rclone_hint) {
         return Ok(true);
@@ -512,20 +559,48 @@ pub async fn instalar_winfsp(
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| r"C:\Windows".to_string());
     let system_root = PathBuf::from(&root_str);
-    let msi_existente = winfsp_msi.filter(|p| p.exists());
-    let ok = if is_windows_admin().await {
-        instalar_winfsp_como_admin(rclone_hint, msi_existente, &system_root).await
-    } else {
-        instalar_winfsp_elevado(rclone_hint, msi_existente, &system_root).await
-    };
-    if ok {
-        Ok(true)
-    } else {
-        Err(
-            "O WinFsp nao foi instalado. Tente de novo e clique em \"Sim\" quando o Windows pedir permissao."
-                .to_string(),
-        )
+    let log_path = std::env::temp_dir().join("infinitydisk-winfsp.log");
+    let mut code = -1i32;
+    let mut detalhe = String::new();
+
+    if let Some(msi) = winfsp_msi.filter(|p| p.exists()) {
+        let tmp_msi = std::env::temp_dir().join("infinitydisk-winfsp.msi");
+        let alvo = if fs::copy(msi, &tmp_msi).is_ok() {
+            tmp_msi.as_path()
+        } else {
+            msi
+        };
+        let _ = ensure_windows_installer_dirs();
+        let elevated = is_windows_admin().await;
+        code = executar_msi_winfsp(alvo, &log_path, &system_root, elevated).await;
+        if winfsp_installed(rclone_hint) {
+            return Ok(true);
+        }
+        detalhe = ler_detalhe_log_msi(&log_path);
     }
+    if code != 1223 && !winfsp_installed(rclone_hint) {
+        let wg_code = executar_winget_winfsp().await;
+        if winfsp_installed(rclone_hint) {
+            return Ok(true);
+        }
+        if code == -1 {
+            code = wg_code;
+        }
+    }
+    if code == 1223 {
+        return Err(
+            "Permissao negada ou cancelada pelo Windows (1223). Clique em \"Instalar WinFsp\" e depois em \"Sim\"."
+                .to_string(),
+        );
+    }
+    let extra = if detalhe.is_empty() {
+        String::new()
+    } else {
+        format!(" {detalhe}")
+    };
+    Err(format!(
+        "O WinFsp nao foi instalado (codigo {code}).{extra} Instale manualmente pelo site winfsp.dev se persistir."
+    ))
 }
 
 /// Controlador de montagem (`rclone mount` ou `net use` no Windows).
@@ -638,6 +713,7 @@ impl Mounter {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ocultar_janela_win(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Falha ao iniciar rclone: {e}"))?;
@@ -685,17 +761,19 @@ impl Mounter {
         letra: &str,
         port: u16,
     ) -> Result<(ModoMontagem, String), String> {
-        let _ = Command::new("sc")
-            .args(["start", "WebClient"])
-            .status()
-            .await;
-        let out = Command::new("net")
-            .args([
-                "use",
-                &format!("{letra}:"),
-                &format!("http://127.0.0.1:{port}/"),
-                "/persistent:no",
-            ])
+        let mut sc = Command::new("sc");
+        sc.args(["start", "WebClient"]);
+        ocultar_janela_win(&mut sc);
+        let _ = sc.status().await;
+        let mut net = Command::new("net");
+        net.args([
+            "use",
+            &format!("{letra}:"),
+            &format!("http://127.0.0.1:{port}/"),
+            "/persistent:no",
+        ]);
+        ocultar_janela_win(&mut net);
+        let out = net
             .output()
             .await
             .map_err(|e| format!("Falha ao executar net use: {e}"))?;
@@ -717,10 +795,10 @@ impl Mounter {
         let mode = self.mode.take();
         if mode == Some(ModoMontagem::Netuse) {
             if let Some(ref l) = letter {
-                let _ = Command::new("net")
-                    .args(["use", &format!("{l}:"), "/delete", "/y"])
-                    .status()
-                    .await;
+                let mut net = Command::new("net");
+                net.args(["use", &format!("{l}:"), "/delete", "/y"]);
+                ocultar_janela_win(&mut net);
+                let _ = net.status().await;
             }
         }
         if cfg!(target_os = "linux") {
@@ -743,10 +821,10 @@ impl Mounter {
             let _ = tokio::time::timeout(Duration::from_secs(3), ch.wait()).await;
             if cfg!(windows) {
                 if let Some(p) = pid {
-                    let _ = Command::new("taskkill")
-                        .args(["/PID", &p.to_string(), "/T", "/F"])
-                        .status()
-                        .await;
+                    let mut tk = Command::new("taskkill");
+                    tk.args(["/PID", &p.to_string(), "/T", "/F"]);
+                    ocultar_janela_win(&mut tk);
+                    let _ = tk.status().await;
                 }
             }
         }
@@ -868,10 +946,24 @@ mod tests {
             .is_dir());
         assert!(base.join("Installer").is_dir());
 
-        let script = montar_script_elevado_winfsp(Some(Path::new(r"C:\app\winfsp.msi")), &base);
+        let log_file = base.join("msi.log");
+        let script =
+            montar_script_elevado_winfsp(Path::new(r"C:\app\winfsp.msi"), &log_file, &base);
         assert!(script.contains("SystemTemp"));
         assert!(script.contains("Installer"));
         assert!(script.contains("msiexec.exe"));
+        assert!(script.contains("/l*v"));
+
+        // Decodifica log UTF-16LE do msiexec e extrai erro real.
+        let sample = "Info\r\nMSI (s) (10:20) Error 2203. Database failed\r\nAction ended: Return value 3.\r\n";
+        let mut utf16 = vec![0xffu8, 0xfe];
+        for u in sample.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&log_file, utf16).map_err(|e| e.to_string())?;
+        let det = ler_detalhe_log_msi(&log_file);
+        assert!(det.contains("2203"));
+        assert!(det.contains("Return value 3"));
 
         let _ = fs::remove_dir_all(&base);
         Ok(())

@@ -384,21 +384,16 @@ where
     Ok(novos)
 }
 
-/// Importa arquivos novos das conversas marcadas usando cursor incremental (`last_id`)
-/// e concorrencia controlada (`Semaphore` de 4 permissoes), gravando no indice em lote.
+/// Busca em paralelo (`Semaphore` de 4) todas as midias novas das conversas selecionadas,
+/// sem segurar nenhum lock no `IndexStore`.
 ///
 /// # Errors
-/// Retorna erro se a varredura no Telegram ou insercao no indice falhar.
-pub async fn importar_conversas<F>(
+/// Retorna erro se alguma tarefa de varredura no Telegram falhar.
+pub async fn buscar_midias_paralelo(
     storage: &StorageBackend,
-    index: &mut IndexStore,
-    conversas: &mut [ChatSyncConfig],
+    conversas: &[ChatSyncConfig],
     cancelado: &AtomicBool,
-    mut on_progresso: F,
-) -> Result<usize, String>
-where
-    F: FnMut(ProgressoSync),
-{
+) -> Result<Vec<(usize, Vec<MensagemMidia>)>, String> {
     let sem = Arc::new(Semaphore::new(MAX_CONCORRENCIA_SYNC));
     let mut tarefas: JoinSet<(usize, Result<Vec<MensagemMidia>, String>)> = JoinSet::new();
     for (idx_c, conv) in conversas.iter().enumerate() {
@@ -424,6 +419,44 @@ where
         lotes.push((idx_c, msgs));
     }
     lotes.sort_by_key(|(i, _)| *i);
+    Ok(lotes)
+}
+
+/// Aplica um lote de mensagens ja baixado de uma conversa diretamente no `IndexStore` atual,
+/// sem clonar o indice inteiro e preservando gravacoes concorrentes do `WebDAV`.
+///
+/// # Errors
+/// Retorna erro se a insercao no indice falhar.
+pub fn aplicar_lote_conversa<F>(
+    index: &mut IndexStore,
+    conv: &mut ChatSyncConfig,
+    msgs: Vec<MensagemMidia>,
+    cancelado: &AtomicBool,
+    mut on_progresso: F,
+) -> Result<usize, String>
+where
+    F: FnMut(ProgressoSync),
+{
+    let mut conhecidas = coletar_conhecidas(index);
+    aplicar_mensagens_conversa(index, conv, msgs, &mut conhecidas, cancelado, &mut on_progresso)
+}
+
+/// Importa arquivos novos das conversas marcadas usando cursor incremental (`last_id`)
+/// e concorrencia controlada (`Semaphore` de 4 permissoes), gravando no indice em lote.
+///
+/// # Errors
+/// Retorna erro se a varredura no Telegram ou insercao no indice falhar.
+pub async fn importar_conversas<F>(
+    storage: &StorageBackend,
+    index: &mut IndexStore,
+    conversas: &mut [ChatSyncConfig],
+    cancelado: &AtomicBool,
+    mut on_progresso: F,
+) -> Result<usize, String>
+where
+    F: FnMut(ProgressoSync),
+{
+    let lotes = buscar_midias_paralelo(storage, conversas, cancelado).await?;
     let mut conhecidas = coletar_conhecidas(index);
     let mut total = 0usize;
     for (idx_c, msgs) in lotes {
