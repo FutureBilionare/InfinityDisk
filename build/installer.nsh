@@ -9,3 +9,10 @@
     DetailPrint "WinFsp: código $0"
   infinitydisk_winfsp_ok:
 !macroend
+
+; Garantir pastas temporarias do sistema (corrige erro MSI 2203 / 1603 em Windows customizado como KernelOS)
+!macro customInstall
+  CreateDirectory "$WINDIR\SystemTemp"
+  CreateDirectory "$WINDIR\System32\config\systemprofile\AppData\Local\Temp"
+  CreateDirectory "$WINDIR\Installer"
+!macroend

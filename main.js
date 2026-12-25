@@ -162,6 +162,17 @@ function isWindowsAdmin() {
     p.on('exit', (code) => resolve(code === 0));
   });
 }
+function ensureWindowsInstallerDirs() {
+  if (isLinux) return;
+  const dirs = [
+    path.join(process.env.SystemRoot || 'C:\\Windows', 'SystemTemp'),
+    path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'config', 'systemprofile', 'AppData', 'Local', 'Temp'),
+    path.join(process.env.SystemRoot || 'C:\\Windows', 'Installer'),
+  ];
+  for (const d of dirs) {
+    try { fs.mkdirSync(d, { recursive: true }); } catch {}
+  }
+}
 function runMsi(msiPath, logPath, elevated) {
   return new Promise((resolve) => {
     const msiexec = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe');
@@ -174,7 +185,8 @@ function runMsi(msiPath, logPath, elevated) {
       return;
     }
     const esc = (v) => String(v).replace(/'/g, "''");
-    const cmd = `try { $p = Start-Process -FilePath '${esc(msiexec)}' -ArgumentList @('/i', '"${esc(msiPath)}"', '/passive', '/norestart', '/l*v', '"${esc(logPath)}"') -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { if ($_.Exception.NativeErrorCode) { exit $_.Exception.NativeErrorCode } exit 1223 }`;
+    const mk = `'C:\\Windows\\SystemTemp','C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\Temp','C:\\Windows\\Installer' | ForEach-Object { if (-not (Test-Path $_)) { New-Item -ItemType Directory -Force -Path $_ | Out-Null } }; `;
+    const cmd = `try { ${mk}$p = Start-Process -FilePath '${esc(msiexec)}' -ArgumentList @('/i', '"${esc(msiPath)}"', '/passive', '/norestart', '/l*v', '"${esc(logPath)}"') -Verb RunAs -Wait -PassThru; exit $p.ExitCode } catch { if ($_.Exception.NativeErrorCode) { exit $_.Exception.NativeErrorCode } exit 1223 }`;
     const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd], { windowsHide: true });
     p.on('error', () => resolve(-1));
     p.on('exit', (code) => resolve(code == null ? -1 : code));
@@ -210,6 +222,7 @@ function instalarWinfsp() {
     if (fs.existsSync(winfspMsi)) {
       let alvoMsi = winfspMsi;
       try { fs.copyFileSync(winfspMsi, tmpMsi); alvoMsi = tmpMsi; } catch {}
+      ensureWindowsInstallerDirs();
       const elevated = await isWindowsAdmin();
       engine.log(elevated ? 'Executando msiexec direto (já é Administrador).' : 'Solicitando permissão de Administrador (UAC) para o WinFsp...');
       code = await runMsi(alvoMsi, logPath, elevated);
