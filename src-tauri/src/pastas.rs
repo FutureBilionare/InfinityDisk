@@ -2,6 +2,7 @@
 //! Compativel com `meta.pastas` de `src/pastas.js`.
 
 use crate::index_store::{base_of, key_of, norm, parent_of, tag_parte, ChatRef, IndexStore, Parte};
+use crate::sync::categoria;
 use crate::sync::{caminho_livre, nome_seguro, PASTA_RAIZ_LEGADA};
 use crate::telegram::{MensagemMidia, StorageBackend, INBOX_CHANNEL_TITLE};
 use serde::{Deserialize, Serialize};
@@ -368,6 +369,7 @@ pub async fn garantir_pasta_inbox_lock_safe(
                 if idx.get(&e.path).is_none() {
                     let _ = idx.mkdirp(&e.path, true).map_err(|err| err.to_string())?;
                 }
+                criar_subpastas_inbox(&mut idx, &e.path);
                 return Ok((e, false));
             }
         }
@@ -377,6 +379,7 @@ pub async fn garantir_pasta_inbox_lock_safe(
     let _ = idx
         .mkdirp(&pasta_inbox, true)
         .map_err(|err| err.to_string())?;
+    criar_subpastas_inbox(&mut idx, &pasta_inbox);
     let mut mapa = ler_mapa(&idx);
     let ent = EntradaPasta {
         path: pasta_inbox,
@@ -908,6 +911,30 @@ fn destino_msg_canal(
     Ok(Some(destino))
 }
 
+/// Subpastas criadas automaticamente dentro da pasta de uso.
+const SUBPASTAS_INBOX: [&str; 3] = ["Documentos", "Vídeos", "Fotos"];
+
+fn criar_subpastas_inbox(index: &mut IndexStore, raiz: &str) {
+    for nome in SUBPASTAS_INBOX {
+        // Falha so se o usuario tiver um arquivo com o mesmo nome; nesse caso fica como esta.
+        let _ = index.mkdirp(&format!("{raiz}/{nome}"), true);
+    }
+}
+
+/// O que chega solto na pasta de uso vai para Documentos, Vídeos ou Fotos; o resto fica na raiz.
+fn separar_por_tipo(ent: &EntradaPasta, destino: String, mime: &str) -> String {
+    if ent.title != INBOX_CHANNEL_TITLE || parent_of(&destino) != ent.path {
+        return destino;
+    }
+    let nome = base_of(&destino);
+    let tipo = categoria(&nome, mime);
+    if SUBPASTAS_INBOX.contains(&tipo) {
+        format!("{}/{tipo}/{nome}", ent.path)
+    } else {
+        destino
+    }
+}
+
 fn aplicar_msgs_canal(
     index: &mut IndexStore,
     ent: &mut EntradaPasta,
@@ -934,6 +961,7 @@ fn aplicar_msgs_canal(
                 continue;
             }
         };
+        let destino = separar_por_tipo(ent, destino, &m.info.mime);
         let dir = parent_of(&destino);
         if index
             .get(&dir)
@@ -1631,6 +1659,20 @@ mod tests {
         assert!(criado);
         assert_eq!(ent.path, "/InfinityDisk");
         assert!(idx.get("/InfinityDisk").is_some());
+        let solto = |n: &str| format!("/InfinityDisk/{n}");
+        assert_eq!(
+            separar_por_tipo(&ent, solto("a.pdf"), ""),
+            solto("Documentos/a.pdf")
+        );
+        assert_eq!(
+            separar_por_tipo(&ent, solto("v.mp4"), ""),
+            solto("Vídeos/v.mp4")
+        );
+        assert_eq!(
+            separar_por_tipo(&ent, solto("x"), "image/jpeg"),
+            solto("Fotos/x")
+        );
+        assert_eq!(separar_por_tipo(&ent, solto("a.zip"), ""), solto("a.zip"));
 
         // Arquivo enviado em /InfinityDisk/foto.jpg vai para o canal de uso InfinityDisk.
         let dest = canal_para(&backend, &mut idx, "/InfinityDisk/foto.jpg")
@@ -1649,7 +1691,7 @@ mod tests {
         );
         let (novos, _) = importar(&backend, &mut idx).await?;
         assert_eq!(novos, 1);
-        assert!(idx.get("/InfinityDisk/celular.jpg").is_some());
+        assert!(idx.get("/InfinityDisk/Fotos/celular.jpg").is_some());
         Ok(())
     }
 
