@@ -2,6 +2,7 @@
 
 pub mod cifra;
 pub mod config;
+pub mod engine;
 pub mod index_store;
 pub mod mount;
 pub mod pastas;
@@ -11,37 +12,380 @@ pub mod updater;
 pub mod webdav;
 
 use config::CaminhosApp;
-use index_store::IndexStore;
-use std::sync::Mutex;
+use engine::{
+    CifraInfo, Engine, EstadoRenderer, OpcoesRenderer, SalvarOpcoesPayload, SalvarSyncPayload,
+    SyncInfo,
+};
+use pastas::ArquivoPasta;
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+use telegram::ConversaTg;
+use updater::InfoAtualizacao;
 
+/// Estado gerenciado pelo runtime Tauri contendo a instancia compartilhada do motor Rust.
 pub struct AppState {
-    pub caminhos: CaminhosApp,
-    pub indice: Mutex<IndexStore>,
+    pub engine: Arc<Engine>,
 }
 
-impl AppState {
-    #[must_use]
-    pub fn novo() -> Self {
-        let caminhos = CaminhosApp::padrao();
-        let mut indice = IndexStore::new(caminhos.arquivo_indice.clone());
-        let _ = indice.load(Some(&caminhos.arquivo_indice_legado));
-        Self {
-            caminhos,
-            indice: Mutex::new(indice),
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ApagarPastaPayload {
+    ChaveSimples(String),
+    Opcoes {
+        chave: String,
+        #[serde(default = "bool_true", rename = "apagarNoTelegram")]
+        apagar_no_telegram: bool,
+    },
+}
+
+const fn bool_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct TrocarSenhaPayload {
+    atual: String,
+    nova: String,
+}
+
+#[tauri::command]
+async fn estado(state: State<'_, AppState>) -> Result<EstadoRenderer, String> {
+    Ok(state.engine.estado().await)
+}
+
+#[tauri::command]
+async fn enviar_codigo(state: State<'_, AppState>, payload: &str) -> Result<Value, String> {
+    state.engine.send_code(payload).await
+}
+
+#[tauri::command]
+async fn entrar(state: State<'_, AppState>, payload: &str) -> Result<Value, String> {
+    state.engine.sign_in(payload).await
+}
+
+#[tauri::command]
+async fn senha(state: State<'_, AppState>, payload: &str) -> Result<Value, String> {
+    state.engine.check_password(payload).await
+}
+
+#[tauri::command]
+async fn qr_iniciar(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.start_qr().await
+}
+
+#[tauri::command]
+async fn qr_cancelar(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.cancel_qr().await;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn parar_reconexao(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.parar_reconexao().await;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn limpar_previas(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.limpar_previas().await;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn montar(
+    state: State<'_, AppState>,
+    payload: Option<String>,
+) -> Result<EstadoRenderer, String> {
+    state.engine.mount(payload).await
+}
+
+#[tauri::command]
+async fn desmontar(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.unmount().await;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn instalar_winfsp(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.instalar_winfsp().await
+}
+
+#[tauri::command]
+async fn abrir_unidade(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let Some(caminho) = state.engine.caminho_montado().await else {
+        return Err("Unidade nao esta montada.".to_string());
+    };
+    app.opener()
+        .open_path(caminho, None::<&str>)
+        .map_err(|e| format!("Falha ao abrir unidade: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn letras(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.engine.refresh_letters().await)
+}
+
+#[tauri::command]
+async fn backup(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.backup_now().await?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn conversas(state: State<'_, AppState>) -> Result<Vec<ConversaTg>, String> {
+    state.engine.listar_conversas().await
+}
+
+#[tauri::command]
+async fn salvar_sync(
+    state: State<'_, AppState>,
+    payload: SalvarSyncPayload,
+) -> Result<SyncInfo, String> {
+    state.engine.salvar_sync(payload).await
+}
+
+#[tauri::command]
+async fn sincronizar(state: State<'_, AppState>) -> Result<bool, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::spawn(async move {
+        if let Err(e) = eng.sincronizar().await {
+            eng.emitir_erro(&e).await;
         }
-    }
+    });
+    Ok(true)
 }
 
-/// Ponto de entrada Tauri (sera ligado ao motor completo na etapa final).
+#[tauri::command]
+async fn buscar_mudancas(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.buscar_mudancas().await
+}
+
+#[tauri::command]
+async fn reativar_pasta(state: State<'_, AppState>, payload: &str) -> Result<SyncInfo, String> {
+    state.engine.reativar_pasta(payload).await
+}
+
+#[tauri::command]
+async fn apagar_pasta_completo(
+    state: State<'_, AppState>,
+    payload: ApagarPastaPayload,
+) -> Result<SyncInfo, String> {
+    let (chave, apagar_no_telegram) = match payload {
+        ApagarPastaPayload::ChaveSimples(c) => (c, true),
+        ApagarPastaPayload::Opcoes {
+            chave,
+            apagar_no_telegram,
+        } => (chave, apagar_no_telegram),
+    };
+    state
+        .engine
+        .apagar_pasta_completo(&chave, apagar_no_telegram)
+        .await
+}
+
+#[tauri::command]
+async fn listar_arquivos_pasta(
+    state: State<'_, AppState>,
+    payload: &str,
+) -> Result<Vec<ArquivoPasta>, String> {
+    state.engine.listar_arquivos_pasta(payload).await
+}
+
+#[tauri::command]
+async fn apagar_arquivos_bulk(
+    state: State<'_, AppState>,
+    payload: Vec<String>,
+) -> Result<Value, String> {
+    state.engine.apagar_arquivos_bulk(&payload).await
+}
+
+#[tauri::command]
+async fn sair(state: State<'_, AppState>) -> Result<bool, String> {
+    state.engine.logout().await;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn abrir_dados(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let dir = state.engine.caminhos.pasta_dados.clone();
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Falha ao abrir pasta de dados: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn opcoes(state: State<'_, AppState>) -> Result<OpcoesRenderer, String> {
+    Ok(state.engine.opcoes().await)
+}
+
+#[tauri::command]
+async fn salvar_opcoes(
+    state: State<'_, AppState>,
+    payload: SalvarOpcoesPayload,
+) -> Result<Value, String> {
+    state.engine.salvar_opcoes(payload).await
+}
+
+#[tauri::command]
+async fn escolher_pasta_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let padrao = PathBuf::from(state.engine.opcoes().await.pasta_cache);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Pasta do cache do InfinityDisk")
+        .set_directory(padrao)
+        .pick_folder(move |escolhida| {
+            let _ = tx.send(escolhida.and_then(|fp| fp.into_path().ok()));
+        });
+    let Ok(Some(caminho)) = rx.await else {
+        return Ok(None);
+    };
+    let validado = state.engine.validar_pasta_cache_escolhida(&caminho).await?;
+    Ok(Some(validado))
+}
+
+#[tauri::command]
+async fn cifra_ligar(
+    state: State<'_, AppState>,
+    payload: Option<String>,
+) -> Result<CifraInfo, String> {
+    state
+        .engine
+        .ligar_cifra(payload.as_deref().unwrap_or(""))
+        .await
+}
+
+#[tauri::command]
+async fn cifra_desligar(state: State<'_, AppState>) -> Result<CifraInfo, String> {
+    state.engine.desligar_cifra().await
+}
+
+#[tauri::command]
+async fn cifra_desbloquear(state: State<'_, AppState>, payload: &str) -> Result<CifraInfo, String> {
+    state.engine.desbloquear_cifra(payload).await
+}
+
+#[tauri::command]
+async fn cifra_trocar(
+    state: State<'_, AppState>,
+    payload: TrocarSenhaPayload,
+) -> Result<CifraInfo, String> {
+    state
+        .engine
+        .trocar_senha_cifra(&payload.atual, &payload.nova)
+        .await
+}
+
+#[tauri::command]
+async fn verificar_atualizacao(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<InfoAtualizacao, String> {
+    let info = updater::verificar_atualizacao(&app).await?;
+    state.engine.definir_atualizacao(info.clone()).await;
+    Ok(info)
+}
+
+#[tauri::command]
+async fn instalar_atualizacao(app: AppHandle) -> Result<InfoAtualizacao, String> {
+    updater::instalar_atualizacao(&app).await
+}
+
+fn iniciar_tarefas_fundo(eng: Arc<Engine>, app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        eng.associar_app(app.clone()).await;
+        let _ = eng.refresh_letters().await;
+        let eng_upd = Arc::clone(&eng);
+        let app_upd = app.clone();
+        tokio::spawn(async move {
+            if let Ok(info) = updater::verificar_atualizacao(&app_upd).await {
+                eng_upd.definir_atualizacao(info).await;
+            }
+        });
+        let _ = eng.resume().await;
+        let _ = eng.refresh_letters().await;
+        let mut minuto = 0u64;
+        let mut intervalo = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            intervalo.tick().await;
+            minuto = minuto.saturating_add(1);
+            eng.tick_fundo(minuto).await;
+        }
+    });
+}
+
+/// Ponto de entrada principal da aplicacao Tauri v2.
 ///
 /// # Panics
-/// Encerra o processo se o runtime Tauri falhar ao iniciar.
+/// Encerra o processo se o runtime Tauri nao conseguir inicializar.
 pub fn run() {
-    tauri::Builder::default()
+    let engine = Engine::novo(CaminhosApp::padrao());
+    let eng_setup = Arc::clone(&engine);
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState::novo())
-        .run(tauri::generate_context!())
-        .expect("erro ao iniciar InfinityDisk (Tauri v2)");
+        .manage(AppState { engine })
+        .setup(move |app| {
+            iniciar_tarefas_fundo(Arc::clone(&eng_setup), app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            estado,
+            enviar_codigo,
+            entrar,
+            senha,
+            qr_iniciar,
+            qr_cancelar,
+            parar_reconexao,
+            limpar_previas,
+            montar,
+            desmontar,
+            instalar_winfsp,
+            abrir_unidade,
+            letras,
+            backup,
+            conversas,
+            salvar_sync,
+            sincronizar,
+            buscar_mudancas,
+            reativar_pasta,
+            apagar_pasta_completo,
+            listar_arquivos_pasta,
+            apagar_arquivos_bulk,
+            sair,
+            abrir_dados,
+            opcoes,
+            salvar_opcoes,
+            escolher_pasta_cache,
+            cifra_ligar,
+            cifra_desligar,
+            cifra_desbloquear,
+            cifra_trocar,
+            verificar_atualizacao,
+            instalar_atualizacao,
+        ])
+        .build(tauri::generate_context!())
+        .expect("erro ao construir InfinityDisk (Tauri v2)");
+
+    app.run(|handle, event| {
+        if let RunEvent::ExitRequested { .. } | RunEvent::Exit = event {
+            let eng = Arc::clone(&handle.state::<AppState>().engine);
+            tauri::async_runtime::block_on(async move {
+                eng.shutdown().await;
+            });
+        }
+    });
 }

@@ -1190,4 +1190,57 @@ mod tests {
         srv.encerrar().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn ataque_acentos_copy_compartilha_msg_lock_e_ranges_especiais() -> Result<(), String> {
+        let (mut srv, mem) = iniciar_servidor_teste(1024, false).await?;
+        let auth = [("Authorization", "Bearer tok-secreto")];
+
+        // LOCK cria arquivo vazio e devolve Lock-Token; UNLOCK devolve 204.
+        let (st_lk, head_lk, _) = http_req(srv.port, "LOCK", "/novo.txt", &auth, &[]).await?;
+        assert_eq!(st_lk, 200);
+        assert!(head_lk.to_ascii_lowercase().contains("lock-token:"));
+        let (st_ul, _, _) = http_req(srv.port, "UNLOCK", "/novo.txt", &auth, &[]).await?;
+        assert_eq!(st_ul, 204);
+
+        // Arquivo com espacos e acentos + ranges sufixo e aberto.
+        let encoded = "/Caf%C3%A9%20e%20A%C3%A7%C3%BAcar.txt";
+        let dados = b"0123456789abcdefghij";
+        let (st_put, _, _) = http_req(srv.port, "PUT", encoded, &auth, dados).await?;
+        assert_eq!(st_put, 201);
+        assert_eq!(mem.total_mensagens(), 1);
+
+        let rng_suf = [
+            ("Authorization", "Bearer tok-secreto"),
+            ("Range", "bytes=-5"),
+        ];
+        let (st_s, _, b_s) = http_req(srv.port, "GET", encoded, &rng_suf, &[]).await?;
+        assert_eq!(st_s, 206);
+        assert_eq!(b_s, b"fghij");
+
+        let rng_open = [
+            ("Authorization", "Bearer tok-secreto"),
+            ("Range", "bytes=15-"),
+        ];
+        let (st_o, _, b_o) = http_req(srv.port, "GET", encoded, &rng_open, &[]).await?;
+        assert_eq!(st_o, 206);
+        assert_eq!(b_o, b"fghij");
+
+        // COPY compartilha a mesma mensagem; apagar copia NAO apaga a mensagem do original.
+        let cp_hdr = [
+            ("Authorization", "Bearer tok-secreto"),
+            ("Destination", "http://127.0.0.1/copia.txt"),
+        ];
+        let (st_cp, _, _) = http_req(srv.port, "COPY", encoded, &cp_hdr, &[]).await?;
+        assert_eq!(st_cp, 201);
+        let (st_del, _, _) = http_req(srv.port, "DELETE", "/copia.txt", &auth, &[]).await?;
+        assert_eq!(st_del, 204);
+        assert_eq!(mem.total_mensagens(), 1);
+        let (st_orig, _, corpo) = http_req(srv.port, "GET", encoded, &auth, &[]).await?;
+        assert_eq!(st_orig, 200);
+        assert_eq!(corpo, dados);
+
+        srv.encerrar().await;
+        Ok(())
+    }
 }

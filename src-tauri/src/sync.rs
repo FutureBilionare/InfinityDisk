@@ -1,16 +1,20 @@
-//! Sincronizacao de conversas do Telegram (`\Telegram\<conversa>\<categoria>\...`)
+//! Sincronizacao de conversas do Telegram diretamente na raiz (`/<conversa>/<categoria>/...`)
 //! e mesclagem em 3 vias de indices entre computadores (`base`, `local`, `remoto`).
 
 use crate::index_store::{key_of, ChatRef, IndexStore, IndiceJson, NoIndice, Parte};
-use crate::telegram::StorageBackend;
+use crate::telegram::{MensagemMidia, StorageBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
-pub const PASTA_RAIZ: &str = "/Telegram";
+pub const PASTA_RAIZ_LEGADA: &str = "/Telegram";
 const MAX_COLISOES_NOME: usize = 10_000;
+const MAX_CONCORRENCIA_SYNC: usize = 4;
 
 /// Configuracao persistida de uma conversa marcada na aba Sincronizar (`meta.sync.chats[k]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +32,8 @@ pub struct ChatSyncConfig {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
 }
 
 /// Progresso de uma sincronizacao em andamento para a interface.
@@ -268,10 +274,60 @@ fn coletar_conhecidas(index: &IndexStore) -> HashSet<String> {
     conhecidas
 }
 
-async fn importar_uma_conversa<F>(
-    storage: &StorageBackend,
+/// Resolve o caminho raiz `/<nome>` de uma conversa sincronizada, evitando colisao
+/// com pastas-canais existentes (comparando ID do canal) ou arquivos na raiz.
+#[must_use]
+pub fn resolver_pasta_conversa(index: &IndexStore, conv: &ChatSyncConfig) -> String {
+    if let Some(ref salvo) = conv.folder_path {
+        if !salvo.trim().is_empty() {
+            return salvo.clone();
+        }
+    }
+    let base = format!("/{}", nome_seguro(&conv.title, "Conversa"));
+    let pastas_meta = index.meta.get("pastas").and_then(Value::as_object);
+    let chats_meta = index
+        .meta
+        .get("sync")
+        .and_then(|s| s.get("chats"))
+        .and_then(Value::as_object);
+    let mut candidato = base.clone();
+    for tentativa in 0..=100usize {
+        if tentativa == 1 {
+            candidato = format!("{base} (sync)");
+        } else if tentativa > 1 {
+            candidato = format!("{base} (sync {tentativa})");
+        }
+        let k = key_of(&candidato);
+        let colide_pasta_canal = pastas_meta.and_then(|m| m.get(&k)).is_some_and(|e| {
+            let cid = e
+                .get("ref")
+                .and_then(|r| r.get("id"))
+                .and_then(Value::as_str);
+            cid.is_none() || cid != conv.chat_ref.id.as_deref()
+        });
+        let colide_outro_sync = chats_meta.is_some_and(|m| {
+            m.iter().any(|(ck, cv)| {
+                ck != &conv.key
+                    && cv
+                        .get("folderPath")
+                        .and_then(Value::as_str)
+                        .is_some_and(|fp| key_of(fp) == k)
+            })
+        });
+        let colide_arquivo = index
+            .get(&candidato)
+            .is_some_and(crate::index_store::NoIndice::eh_arquivo);
+        if !colide_pasta_canal && !colide_outro_sync && !colide_arquivo {
+            return candidato;
+        }
+    }
+    format!("{base} ({})", conv.key)
+}
+
+fn aplicar_mensagens_conversa<F>(
     index: &mut IndexStore,
     conv: &mut ChatSyncConfig,
+    msgs: Vec<MensagemMidia>,
     conhecidas: &mut HashSet<String>,
     cancelado: &AtomicBool,
     on_progresso: &mut F,
@@ -279,22 +335,16 @@ async fn importar_uma_conversa<F>(
 where
     F: FnMut(ProgressoSync),
 {
-    let pasta = format!("{PASTA_RAIZ}/{}", nome_seguro(&conv.title, "Conversa"));
+    let pasta = resolver_pasta_conversa(index, conv);
+    conv.folder_path = Some(pasta.clone());
     let ck = chave_do_ref(&conv.chat_ref);
     let mut maior = conv.last_id;
     let mut novos = 0usize;
-    let mut vistos = 0usize;
-    on_progresso(ProgressoSync {
-        conversa: conv.title.clone(),
-        novos: 0,
-        vistos: 0,
-    });
-    let msgs = storage.varrer_midia(&conv.chat_ref, conv.last_id).await?;
-    for m in msgs {
+    for (idx_msg, m) in msgs.into_iter().enumerate() {
+        let vistos = idx_msg + 1;
         if cancelado.load(Ordering::Acquire) {
             break;
         }
-        vistos += 1;
         maior = maior.max(m.id);
         let tag = format!("{ck}:{}", m.id);
         if conhecidas.contains(&tag) {
@@ -334,7 +384,8 @@ where
     Ok(novos)
 }
 
-/// Importa arquivos novos das conversas marcadas para `/Telegram/<conversa>/<categoria>/...`.
+/// Importa arquivos novos das conversas marcadas usando cursor incremental (`last_id`)
+/// e concorrencia controlada (`Semaphore` de 4 permissoes), gravando no indice em lote.
 ///
 /// # Errors
 /// Retorna erro se a varredura no Telegram ou insercao no indice falhar.
@@ -348,22 +399,52 @@ pub async fn importar_conversas<F>(
 where
     F: FnMut(ProgressoSync),
 {
-    let mut conhecidas = coletar_conhecidas(index);
-    let mut total = 0usize;
-    for conv in conversas.iter_mut() {
+    let sem = Arc::new(Semaphore::new(MAX_CONCORRENCIA_SYNC));
+    let mut tarefas: JoinSet<(usize, Result<Vec<MensagemMidia>, String>)> = JoinSet::new();
+    for (idx_c, conv) in conversas.iter().enumerate() {
         if cancelado.load(Ordering::Acquire) {
             break;
         }
-        let novos = importar_uma_conversa(
-            storage,
-            index,
-            conv,
-            &mut conhecidas,
-            cancelado,
-            &mut on_progresso,
-        )
-        .await?;
-        total += novos;
+        let st = storage.clone();
+        let sem_c = Arc::clone(&sem);
+        let chat_ref = conv.chat_ref.clone();
+        let last_id = conv.last_id;
+        tarefas.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (idx_c, Err("Semaforo de sync fechado.".to_string()));
+            };
+            let res = st.varrer_midia(&chat_ref, last_id).await;
+            (idx_c, res)
+        });
+    }
+    let mut lotes: Vec<(usize, Vec<MensagemMidia>)> = Vec::with_capacity(conversas.len());
+    while let Some(joined) = tarefas.join_next().await {
+        let (idx_c, res) = joined.map_err(|e| format!("Task de sync falhou: {e}"))?;
+        let msgs = res?;
+        lotes.push((idx_c, msgs));
+    }
+    lotes.sort_by_key(|(i, _)| *i);
+    let mut conhecidas = coletar_conhecidas(index);
+    let mut total = 0usize;
+    for (idx_c, msgs) in lotes {
+        if cancelado.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(conv) = conversas.get_mut(idx_c) {
+            on_progresso(ProgressoSync {
+                conversa: conv.title.clone(),
+                novos: 0,
+                vistos: msgs.len(),
+            });
+            total += aplicar_mensagens_conversa(
+                index,
+                conv,
+                msgs,
+                &mut conhecidas,
+                cancelado,
+                &mut on_progresso,
+            )?;
+        }
     }
     Ok(total)
 }
@@ -730,18 +811,107 @@ mod tests {
             last_id: 0,
             at: 0,
             sinc: None,
+            folder_path: None,
         }];
         let cancel = AtomicBool::new(false);
         let n1 = importar_conversas(&backend, &mut idx, &mut convs, &cancel, |_| {}).await?;
         assert_eq!(n1, 2);
-        assert!(idx
-            .get("/Telegram/Mensagens Salvas/Fotos/foto.jpg")
-            .is_some());
-        assert!(idx
-            .get("/Telegram/Mensagens Salvas/Vídeos/filme.mp4")
-            .is_some());
+        assert!(idx.get("/Mensagens Salvas/Fotos/foto.jpg").is_some());
+        assert!(idx.get("/Mensagens Salvas/Vídeos/filme.mp4").is_some());
 
         // Segunda execucao nao duplica nada.
+        let n2 = importar_conversas(&backend, &mut idx, &mut convs, &cancel, |_| {}).await?;
+        assert_eq!(n2, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn colisao_conversa_sync_com_pasta_canal_usa_sufixo_sync() {
+        let mut idx = IndexStore::new(PathBuf::from("/tmp/colisao-sync.json"));
+        idx.meta.insert(
+            "pastas".to_string(),
+            serde_json::json!({
+                "/projetos": {
+                    "path": "/Projetos",
+                    "title": "Projetos",
+                    "ref": { "type": "channel", "id": "111", "hash": "222" },
+                    "lastId": 0,
+                    "at": 1
+                }
+            }),
+        );
+        let conv_outro = ChatSyncConfig {
+            key: "c999".to_string(),
+            title: "Projetos".to_string(),
+            kind: "canal".to_string(),
+            chat_ref: ChatRef {
+                kind: "channel".to_string(),
+                id: Some("999".to_string()),
+                hash: Some("333".to_string()),
+            },
+            on: true,
+            last_id: 0,
+            at: 0,
+            sinc: None,
+            folder_path: None,
+        };
+        assert_eq!(
+            resolver_pasta_conversa(&idx, &conv_outro),
+            "/Projetos (sync)"
+        );
+
+        let conv_mesmo = ChatSyncConfig {
+            chat_ref: ChatRef {
+                kind: "channel".to_string(),
+                id: Some("111".to_string()),
+                hash: Some("222".to_string()),
+            },
+            ..conv_outro
+        };
+        assert_eq!(resolver_pasta_conversa(&idx, &conv_mesmo), "/Projetos");
+    }
+
+    #[tokio::test]
+    async fn stress_sync_paralelo_8_conversas_800_arquivos() -> Result<(), String> {
+        let mem = Arc::new(MemoriaStorage::novo());
+        let mut convs = Vec::new();
+        for c in 0..8usize {
+            let cid = format!("{}", 9000 + c);
+            let chat_ref = ChatRef {
+                kind: "channel".to_string(),
+                id: Some(cid.clone()),
+                hash: Some("123".to_string()),
+            };
+            for f in 0..100usize {
+                let nome = format!("item_{f:03}.pdf");
+                mem.injetar_mensagem(
+                    Some(&chat_ref),
+                    &nome,
+                    "application/pdf",
+                    "",
+                    vec![1u8; 8],
+                    1_700_000_000,
+                );
+            }
+            convs.push(ChatSyncConfig {
+                key: format!("c{cid}"),
+                title: format!("Canal {c}"),
+                kind: "canal".to_string(),
+                chat_ref,
+                on: true,
+                last_id: 0,
+                at: 0,
+                sinc: None,
+                folder_path: None,
+            });
+        }
+        let backend = StorageBackend::Memoria(mem);
+        let mut idx = IndexStore::new(PathBuf::from("/tmp/sync-stress.json"));
+        let cancel = AtomicBool::new(false);
+        let n1 = importar_conversas(&backend, &mut idx, &mut convs, &cancel, |_| {}).await?;
+        assert_eq!(n1, 800);
+        assert_eq!(idx.stats().files, 800);
+        assert!(idx.get("/Telegram").is_none());
         let n2 = importar_conversas(&backend, &mut idx, &mut convs, &cancel, |_| {}).await?;
         assert_eq!(n2, 0);
         Ok(())

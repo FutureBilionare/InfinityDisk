@@ -353,7 +353,143 @@ fn pasta_tem_dirty(raiz: &Path) -> bool {
     false
 }
 
-/// Instala o `WinFsp` no Windows de forma elevada (`Start-Process -Verb RunAs`), com fallback `winget`.
+/// Caminhos de diretorios temporarios exigidos pelo Windows Installer (MSI).
+/// Corrige erro MSI 2203 / 1603 (`0x80030003 STG_E_PATHNOTFOUND`) em Windows customizados (ex.: `KernelOS`).
+#[must_use]
+pub fn windows_installer_dirs(system_root: &Path) -> [PathBuf; 3] {
+    [
+        system_root.join("SystemTemp"),
+        system_root
+            .join("System32")
+            .join("config")
+            .join("systemprofile")
+            .join("AppData")
+            .join("Local")
+            .join("Temp"),
+        system_root.join("Installer"),
+    ]
+}
+
+/// Garante a existencia dos diretorios do Windows Installer antes de executar `msiexec`.
+///
+/// # Errors
+/// Retorna erro se nao tiver permissao para criar algum dos diretorios sob `%SystemRoot%`.
+pub fn ensure_windows_installer_dirs() -> Result<Vec<PathBuf>, String> {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    ensure_windows_installer_dirs_em(Path::new(&root))
+}
+
+fn ensure_windows_installer_dirs_em(system_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let dirs = windows_installer_dirs(system_root);
+    let mut criados = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Falha ao garantir diretorio do Windows Installer ({}): {e}",
+                dir.display()
+            )
+        })?;
+        criados.push(dir);
+    }
+    Ok(criados)
+}
+
+async fn is_windows_admin() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    Command::new("net")
+        .arg("session")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+fn montar_script_elevado_winfsp(msi_opt: Option<&Path>, system_root: &Path) -> String {
+    let criar_dirs: Vec<String> = windows_installer_dirs(system_root)
+        .into_iter()
+        .map(|d| {
+            let esc = d.to_string_lossy().replace('\'', "''");
+            format!("New-Item -ItemType Directory -Force -Path '{esc}' | Out-Null")
+        })
+        .collect();
+    let prefixo = criar_dirs.join("; ");
+    if let Some(msi) = msi_opt {
+        let msi_esc = msi.to_string_lossy().replace('\'', "''");
+        format!(
+            "{prefixo}; Start-Process msiexec.exe -Wait -ArgumentList '/i','\"{msi_esc}\"','/passive','/norestart'"
+        )
+    } else {
+        format!(
+            "{prefixo}; Start-Process winget.exe -Wait -ArgumentList 'install','--id','WinFsp.WinFsp','-e','--silent','--accept-package-agreements','--accept-source-agreements'"
+        )
+    }
+}
+
+async fn instalar_winfsp_como_admin(
+    rclone_hint: Option<&Path>,
+    msi_opt: Option<&Path>,
+    system_root: &Path,
+) -> bool {
+    let _ = ensure_windows_installer_dirs();
+    if let Some(msi) = msi_opt {
+        let msiexec = system_root.join("System32").join("msiexec.exe");
+        let _ = Command::new(msiexec)
+            .args(["/i", &msi.to_string_lossy(), "/passive", "/norestart"])
+            .status()
+            .await;
+        if winfsp_installed(rclone_hint) {
+            return true;
+        }
+    }
+    let _ = Command::new("winget.exe")
+        .args([
+            "install",
+            "--id",
+            "WinFsp.WinFsp",
+            "-e",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])
+        .status()
+        .await;
+    winfsp_installed(rclone_hint)
+}
+
+async fn instalar_winfsp_elevado(
+    rclone_hint: Option<&Path>,
+    msi_opt: Option<&Path>,
+    system_root: &Path,
+) -> bool {
+    let _ = ensure_windows_installer_dirs();
+    for alvo in [msi_opt, None] {
+        let inner = montar_script_elevado_winfsp(alvo, system_root).replace('\'', "''");
+        let cmd = format!(
+            "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command','{inner}'"
+        );
+        let _ = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .status()
+            .await;
+        if winfsp_installed(rclone_hint) {
+            return true;
+        }
+        if alvo.is_none() {
+            break;
+        }
+    }
+    false
+}
+
+/// Instala o `WinFsp` no Windows: garante diretorios MSI (corrige erro 2203/1603),
+/// roda `msiexec.exe` direto se ja for Administrador ou elevado via `-Verb RunAs` + fallback `winget`.
 /// No Linux apenas confirma se `fusermount3` + `rclone` estao disponiveis.
 ///
 /// # Errors
@@ -371,32 +507,18 @@ pub async fn instalar_winfsp(
     if winfsp_installed(rclone_hint) {
         return Ok(true);
     }
-    if let Some(msi) = winfsp_msi.filter(|p| p.exists()) {
-        let msi_str = msi.to_string_lossy().replace('\'', "''");
-        let ps = format!(
-            "Start-Process msiexec.exe -Verb RunAs -Wait -ArgumentList '/i','\"{msi_str}\"','/passive','/norestart'"
-        );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .status()
-            .await;
-        if winfsp_installed(rclone_hint) {
-            return Ok(true);
-        }
-    }
-    // Fallback via winget elevado
-    let ps_winget = "Start-Process winget.exe -Verb RunAs -Wait -ArgumentList 'install','--id','WinFsp.WinFsp','-e','--silent','--accept-package-agreements','--accept-source-agreements'";
-    let _ = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_winget,
-        ])
-        .status()
-        .await;
-    if winfsp_installed(rclone_hint) {
+    let root_str = std::env::var("SystemRoot")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let system_root = PathBuf::from(&root_str);
+    let msi_existente = winfsp_msi.filter(|p| p.exists());
+    let ok = if is_windows_admin().await {
+        instalar_winfsp_como_admin(rclone_hint, msi_existente, &system_root).await
+    } else {
+        instalar_winfsp_elevado(rclone_hint, msi_existente, &system_root).await
+    };
+    if ok {
         Ok(true)
     } else {
         Err(
@@ -728,6 +850,28 @@ mod tests {
         assert_eq!(r.mantidas, 1);
         assert!(!base.join("vfs/limpo").exists());
         assert!(base.join("vfs/pendente").exists());
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn garante_diretorios_windows_installer_msi() -> Result<(), String> {
+        let base =
+            std::env::temp_dir().join(format!("infinitydisk-msi-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let criados = ensure_windows_installer_dirs_em(&base)?;
+        assert_eq!(criados.len(), 3);
+        assert!(base.join("SystemTemp").is_dir());
+        assert!(base
+            .join("System32/config/systemprofile/AppData/Local/Temp")
+            .is_dir());
+        assert!(base.join("Installer").is_dir());
+
+        let script = montar_script_elevado_winfsp(Some(Path::new(r"C:\app\winfsp.msi")), &base);
+        assert!(script.contains("SystemTemp"));
+        assert!(script.contains("Installer"));
+        assert!(script.contains("msiexec.exe"));
 
         let _ = fs::remove_dir_all(&base);
         Ok(())

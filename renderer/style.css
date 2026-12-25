@@ -548,3 +548,34 @@ details summary { cursor: pointer; color: var(--accent); font-size: 13px; margin
 .reg-details summary { margin-bottom: 0; font-size: 12px; color: var(--suave); }
 .reg-details[open] summary { margin-bottom: 8px; color: var(--accent); }
 .log-inline { min-height: 120px; max-height: 220px; background: var(--fundo); font-size: 11px; padding: 10px; }
+
+/* Pastas expansiveis + selecao em lote + exclusao granular + banner de update */
+.pasta-wrap { border-bottom: 1px solid #181818; }
+.pasta-wrap:last-child { border-bottom: 0; }
+.pasta-wrap .pasta-row { border-bottom: 0; gap: 6px; }
+.pasta-toggle {
+  background: transparent; border: 0; color: var(--suave);
+  cursor: pointer; padding: 2px 4px; font-size: 12px; line-height: 1;
+}
+.pasta-toggle:hover { color: var(--texto); }
+.pasta-confirm {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 6px 8px 24px;
+}
+.pasta-arqs {
+  padding: 4px 6px 8px 20px; display: flex; flex-direction: column; gap: 4px;
+  max-height: 180px; overflow-y: auto;
+}
+.pasta-bulk-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-bottom: 4px; border-bottom: 1px solid #1c1c1c;
+}
+.pasta-sel-all {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--suave);
+  cursor: pointer;
+}
+.pasta-arq-item {
+  display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--texto);
+  cursor: pointer; padding: 2px 0;
+}
+.pasta-arq-item .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner-update { margin-bottom: 10px; }

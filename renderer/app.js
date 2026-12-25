@@ -319,31 +319,238 @@ function renderSync(sy) {
 }
 
 let pastasAssin = '';
+const pastasAbertas = new Set();
+const pastasConfirm = new Set();
+const pastaArqsCache = new Map();
+const pastaSel = new Map();
 const FOLDER_SVG = '<svg class="pasta-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>';
+
+function selSet(chave) {
+  if (typeof chave !== 'string' || !chave) throw new Error('Chave de pasta ausente');
+  let s = pastaSel.get(chave);
+  if (!s) {
+    s = new Set();
+    pastaSel.set(chave, s);
+  }
+  return s;
+}
+
+async function recarregarArquivosPasta(chave) {
+  if (typeof chave !== 'string' || !chave) return;
+  if (!api.listarArquivosPasta) return;
+  const r = await chamar(null, 'listarArquivosPasta', chave);
+  if (!Array.isArray(r)) return;
+  pastaArqsCache.set(chave, r);
+  const validos = new Set(r.map((a) => a.path));
+  const sel = selSet(chave);
+  for (const p of [...sel]) {
+    if (!validos.has(p)) sel.delete(p);
+  }
+  pastasAssin = '';
+  if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+}
+
+function criarBarraBulk(chave, arqs, sel) {
+  if (!chave || !Array.isArray(arqs)) throw new Error('Dados da pasta invalidos');
+  if (!(sel instanceof Set)) throw new Error('Selecao invalida');
+  const bar = document.createElement('div');
+  bar.className = 'pasta-bulk-bar';
+  const lbl = document.createElement('label');
+  lbl.className = 'pasta-sel-all';
+  const chkAll = document.createElement('input');
+  chkAll.type = 'checkbox';
+  chkAll.checked = arqs.length > 0 && sel.size === arqs.length;
+  chkAll.onchange = () => {
+    if (!arqs.length) return;
+    sel.clear();
+    if (chkAll.checked) arqs.forEach((a) => sel.add(a.path));
+    pastasAssin = '';
+    if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+  };
+  lbl.append(chkAll, document.createTextNode(sel.size > 0 ? `${sel.size} selecionado(s)` : 'Selecionar todos'));
+  const btBulk = document.createElement('button');
+  btBulk.className = 'perigo mini';
+  btBulk.textContent = sel.size > 0 ? `Apagar selecionados (${sel.size})` : 'Apagar selecionados';
+  btBulk.disabled = sel.size === 0;
+  btBulk.onclick = async () => {
+    const lista = [...sel];
+    if (lista.length === 0) return;
+    if (!confirm(`Apagar ${lista.length} arquivo(s) selecionado(s) do disco e do Telegram?`)) return;
+    const res = await chamar(btBulk, 'apagarArquivosBulk', lista);
+    if (!res) return;
+    sel.clear();
+    toast(`${res.removidos} arquivo(s) apagado(s).`);
+    await recarregarArquivosPasta(chave);
+  };
+  bar.append(lbl, btBulk);
+  return bar;
+}
+
+function criarListaArquivosPasta(chave) {
+  if (typeof chave !== 'string' || !chave) throw new Error('Chave ausente');
+  const box = document.createElement('div');
+  box.className = 'pasta-arqs';
+  const arqs = pastaArqsCache.get(chave);
+  if (!arqs) {
+    box.innerHTML = '<p class="vazio">Carregando arquivos...</p>';
+    return box;
+  }
+  if (arqs.length === 0) {
+    box.innerHTML = '<p class="vazio">Nenhum arquivo nesta pasta.</p>';
+    return box;
+  }
+  const sel = selSet(chave);
+  box.appendChild(criarBarraBulk(chave, arqs, sel));
+  const maxItens = Math.min(arqs.length, 300);
+  for (let i = 0; i < maxItens; i += 1) {
+    const a = arqs[i];
+    if (!a || !a.path) continue;
+    const item = document.createElement('label');
+    item.className = 'pasta-arq-item';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = sel.has(a.path);
+    chk.onchange = () => {
+      if (!a.path) return;
+      if (chk.checked) sel.add(a.path);
+      else sel.delete(a.path);
+      pastasAssin = '';
+      if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+    };
+    const nm = document.createElement('span');
+    nm.className = 't';
+    nm.textContent = a.relPath || a.nome;
+    nm.title = a.path;
+    const sz = document.createElement('span');
+    sz.className = 'tag';
+    sz.textContent = fmt(a.size);
+    item.append(chk, nm, sz);
+    box.appendChild(item);
+  }
+  return box;
+}
+
+function criarBarraConfirmarPasta(p, nome) {
+  if (!p || !p.chave) throw new Error('Pasta invalida para confirmacao');
+  if (!nome) throw new Error('Nome da pasta ausente');
+  const bar = document.createElement('div');
+  bar.className = 'pasta-confirm';
+  const btDisco = document.createElement('button');
+  btDisco.className = 'sec mini';
+  btDisco.textContent = 'Só do disco';
+  btDisco.onclick = async () => {
+    if (!p.chave) return;
+    const ok = await chamar(btDisco, 'apagarPastaCompleto', { chave: p.chave, apagarNoTelegram: false });
+    if (!ok) return;
+    pastasConfirm.delete(p.chave);
+    pastasAbertas.delete(p.chave);
+    toast(`Pasta "${nome}" removida do disco (canal preservado).`);
+  };
+  const btTudo = document.createElement('button');
+  btTudo.className = 'perigo mini';
+  btTudo.textContent = 'Apagar 100% (+ Telegram)';
+  btTudo.onclick = async () => {
+    if (!p.chave) return;
+    const msg = `Apagar 100% a pasta "${nome}"?\n\nIsso remove a pasta do computador E apaga o canal privado "${p.title}" com todos os arquivos no Telegram. Essa ação não pode ser desfeita.`;
+    if (!confirm(msg)) return;
+    const ok = await chamar(btTudo, 'apagarPastaCompleto', { chave: p.chave, apagarNoTelegram: true });
+    if (!ok) return;
+    pastasConfirm.delete(p.chave);
+    pastasAbertas.delete(p.chave);
+    pastaArqsCache.delete(p.chave);
+    toast(`Pasta "${nome}" e canal apagados 100%.`);
+  };
+  const btCanc = document.createElement('button');
+  btCanc.className = 'sec mini';
+  btCanc.textContent = 'Cancelar';
+  btCanc.onclick = () => {
+    if (!pastasConfirm.has(p.chave)) return;
+    pastasConfirm.delete(p.chave);
+    pastasAssin = '';
+    if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+  };
+  bar.append(btDisco, btTudo, btCanc);
+  return bar;
+}
+
+function criarLinhaPasta(p) {
+  if (!p || !p.chave || !p.path) throw new Error('Item de pasta invalido');
+  const wrap = document.createElement('div');
+  wrap.className = 'pasta-wrap';
+  const row = document.createElement('div');
+  row.className = 'conv pasta-row';
+  const nome = p.path.slice(1);
+  const aberta = pastasAbertas.has(p.chave);
+  if (!p.off && !p.apagado && api.listarArquivosPasta) {
+    const btExp = document.createElement('button');
+    btExp.className = 'pasta-toggle';
+    btExp.textContent = aberta ? '▾' : '▸';
+    btExp.title = aberta ? 'Recolher arquivos' : 'Expandir arquivos';
+    btExp.onclick = async () => {
+      if (!p.chave) return;
+      if (pastasAbertas.has(p.chave)) pastasAbertas.delete(p.chave);
+      else {
+        pastasAbertas.add(p.chave);
+        await recarregarArquivosPasta(p.chave);
+      }
+      pastasAssin = '';
+      if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+    };
+    row.appendChild(btExp);
+  }
+  row.insertAdjacentHTML('beforeend', `${FOLDER_SVG}<span class="t"></span><span class="tag"></span><i class="pasta-dot"></i>`);
+  row.querySelector('.t').textContent = nome;
+  row.querySelector('.t').title = p.title && p.title !== nome ? `Canal "${p.title}"` : nome;
+  row.querySelector('.tag').textContent = p.apagado ? 'apagado' : p.off ? 'fora' : `${p.arquivos.toLocaleString('pt-BR')} arq.`;
+  if (p.off || p.apagado) row.querySelector('.pasta-dot').classList.add('off');
+  if (p.off && !p.apagado) {
+    const btRest = document.createElement('button');
+    btRest.className = 'sec mini';
+    btRest.textContent = 'Restaurar';
+    btRest.onclick = async () => {
+      if (!p.chave) return;
+      if (await chamar(btRest, 'reativarPasta', p.chave)) toast('Pasta restaurada.');
+    };
+    row.appendChild(btRest);
+  }
+  if (api.apagarPastaCompleto) {
+    const btDel = document.createElement('button');
+    btDel.className = 'perigo mini';
+    btDel.textContent = 'Apagar';
+    btDel.title = 'Apagar pasta (só do disco ou 100% com o canal no Telegram)';
+    btDel.onclick = () => {
+      if (!p.chave) return;
+      if (pastasConfirm.has(p.chave)) pastasConfirm.delete(p.chave);
+      else pastasConfirm.add(p.chave);
+      pastasAssin = '';
+      if (estado && estado.sync) desenharPastas(estado.sync.pastas || []);
+    };
+    row.appendChild(btDel);
+  }
+  wrap.appendChild(row);
+  if (pastasConfirm.has(p.chave)) wrap.appendChild(criarBarraConfirmarPasta(p, nome));
+  if (aberta && !p.off && !p.apagado) wrap.appendChild(criarListaArquivosPasta(p.chave));
+  return wrap;
+}
+
+function podarEstadoPastas(lista) {
+  if (!Array.isArray(lista)) return;
+  const ativas = new Set(lista.map((p) => p.chave));
+  for (const k of [...pastaSel.keys()]) if (!ativas.has(k)) pastaSel.delete(k);
+  for (const k of [...pastaArqsCache.keys()]) if (!ativas.has(k)) pastaArqsCache.delete(k);
+}
+
 function desenharPastas(lista) {
-  const assin = JSON.stringify(lista);
-  if (assin === pastasAssin) return;
-  pastasAssin = assin;
+  if (!Array.isArray(lista)) return;
+  podarEstadoPastas(lista);
+  const estadoUi = JSON.stringify([lista, [...pastasAbertas], [...pastasConfirm]]);
+  if (estadoUi === pastasAssin) return;
+  pastasAssin = estadoUi;
   const el = $('listaPastas');
+  if (!el) return;
   if (!lista.length) { el.innerHTML = '<p class="vazio">Nenhuma pasta ainda.</p>'; return; }
   el.innerHTML = '';
-  for (const p of lista) {
-    const row = document.createElement('div');
-    row.className = 'conv pasta-row';
-    const nome = p.path.slice(1);
-    row.innerHTML = `${FOLDER_SVG}<span class="t"></span><span class="tag"></span><i class="pasta-dot"></i>`;
-    row.querySelector('.t').textContent = nome;
-    row.querySelector('.t').title = p.title && p.title !== nome ? `Canal "${p.title}"` : nome;
-    row.querySelector('.tag').textContent = p.apagado ? 'apagado' : p.off ? 'fora' : `${p.arquivos.toLocaleString('pt-BR')} arq.`;
-    if (p.off || p.apagado) row.querySelector('.pasta-dot').classList.add('off');
-    if (p.off && !p.apagado) {
-      const b = document.createElement('button');
-      b.className = 'sec'; b.textContent = 'Restaurar';
-      b.onclick = async () => { if (await chamar(b, 'reativarPasta', p.chave)) toast('Pasta restaurada.'); };
-      row.appendChild(b);
-    }
-    el.appendChild(row);
-  }
+  for (const p of lista) el.appendChild(criarLinhaPasta(p));
 }
 
 const rotulo = { salvas: 'Mensagens Salvas', canal: 'Canal', grupo: 'Grupo' };

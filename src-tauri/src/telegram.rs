@@ -32,8 +32,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
-pub const CHANNEL_TITLE: &str = "InfinityDisk";
+pub const CHANNEL_TITLE: &str = "InfinityDisk Logs";
+pub const INBOX_CHANNEL_TITLE: &str = "InfinityDisk";
 pub const CHANNEL_MARK: &str = "#infinitydisk-v1";
+pub const INBOX_CHANNEL_MARK: &str = "#infinitydisk-inbox";
 pub const INDEX_FILE_NAME: &str = "infinitydisk-indice.json";
 pub const CHUNK_DOWNLOAD: u64 = 1024 * 1024;
 pub const UP_PARTE: usize = 512 * 1024;
@@ -1009,7 +1011,9 @@ impl TelegramStorage {
         }
     }
 
-    /// Garante a existencia do canal privado `InfinityDisk` (salvo, encontrado ou recem-criado).
+    /// Garante a existencia do canal tecnico `InfinityDisk Logs` (`#infinitydisk-v1`).
+    /// Migracao automatica: se existir um canal antigo chamado `InfinityDisk` com `#infinitydisk-v1`
+    /// (ou salvo em `config.channel`), preserva o ID e renomeia para `InfinityDisk Logs`.
     ///
     /// # Errors
     /// Retorna erro se nao conseguir validar, procurar ou criar o canal no Telegram.
@@ -1019,13 +1023,34 @@ impl TelegramStorage {
     ) -> Result<(CanalConfig, bool), String> {
         if let Some(cfg) = saved {
             if self.validar_canal_salvo(cfg).await {
-                if let Ok(mut g) = self.peer.write() {
-                    *g = Some(cfg.clone());
+                let mut migrado = cfg.clone();
+                if migrado.title != CHANNEL_TITLE {
+                    let chat_ref = ChatRef {
+                        kind: "channel".to_string(),
+                        id: Some(migrado.id.clone()),
+                        hash: Some(migrado.hash.clone()),
+                    };
+                    if self.renomear_canal(&chat_ref, CHANNEL_TITLE).await.is_ok() {
+                        migrado.title = CHANNEL_TITLE.to_string();
+                    }
                 }
-                return Ok((cfg.clone(), false));
+                if let Ok(mut g) = self.peer.write() {
+                    *g = Some(migrado.clone());
+                }
+                return Ok((migrado, false));
             }
         }
-        if let Some(encontrado) = self.procurar_canal_principal().await? {
+        if let Some(mut encontrado) = self.procurar_canal_principal().await? {
+            if encontrado.title != CHANNEL_TITLE {
+                let chat_ref = ChatRef {
+                    kind: "channel".to_string(),
+                    id: Some(encontrado.id.clone()),
+                    hash: Some(encontrado.hash.clone()),
+                };
+                if self.renomear_canal(&chat_ref, CHANNEL_TITLE).await.is_ok() {
+                    encontrado.title = CHANNEL_TITLE.to_string();
+                }
+            }
             if let Ok(mut g) = self.peer.write() {
                 *g = Some(encontrado.clone());
             }
@@ -1035,7 +1060,7 @@ impl TelegramStorage {
             .criar_canal_interno(
                 CHANNEL_TITLE,
                 &format!(
-                    "Armazenamento da unidade InfinityDisk. Nao apague as mensagens daqui. {CHANNEL_MARK}"
+                    "Canal tecnico do InfinityDisk (indice fixado e logs). Nao apague as mensagens daqui. {CHANNEL_MARK}"
                 ),
             )
             .await?;
@@ -1048,6 +1073,36 @@ impl TelegramStorage {
             *g = Some(cfg.clone());
         }
         Ok((cfg, true))
+    }
+
+    /// Garante a existencia do canal de uso `InfinityDisk` (caixa de entrada livre -> `/InfinityDisk/`).
+    ///
+    /// # Errors
+    /// Retorna erro se nao conseguir localizar nem criar o canal de uso no Telegram.
+    pub async fn ensure_inbox_channel(&self) -> Result<(ChatRef, bool), String> {
+        let canais = self.meus_canais().await?;
+        if let Some(ex) = canais
+            .into_iter()
+            .find(|c| c.title.eq_ignore_ascii_case(INBOX_CHANNEL_TITLE))
+        {
+            return Ok((
+                ChatRef {
+                    kind: "channel".to_string(),
+                    id: Some(ex.id),
+                    hash: Some(ex.hash),
+                },
+                false,
+            ));
+        }
+        let criado = self
+            .criar_canal_interno(
+                INBOX_CHANNEL_TITLE,
+                &format!(
+                    "Caixa de entrada do InfinityDisk. Arquivos enviados aqui aparecem em /InfinityDisk/ no computador. {INBOX_CHANNEL_MARK} #infinitydisk-pasta"
+                ),
+            )
+            .await?;
+        Ok((criado, true))
     }
 
     async fn validar_canal_salvo(&self, cfg: &CanalConfig) -> bool {
@@ -1079,7 +1134,7 @@ impl TelegramStorage {
                 continue;
             };
             let raw = &ch.raw;
-            if !raw.creator || raw.title != CHANNEL_TITLE {
+            if !raw.creator || (raw.title != CHANNEL_TITLE && raw.title != INBOX_CHANNEL_TITLE) {
                 continue;
             }
             let hash = raw.access_hash.unwrap_or(0);
@@ -1134,6 +1189,27 @@ impl TelegramStorage {
             "Pasta da unidade InfinityDisk. O que voce enviar aqui aparece na pasta do computador. #infinitydisk-pasta",
         )
         .await
+    }
+
+    /// Apaga permanentemente um canal privado e todas as suas mensagens no Telegram (`channels.deleteChannel`).
+    ///
+    /// # Errors
+    /// Retorna erro se a referencia for invalida ou o Telegram recusar a exclusao.
+    pub async fn apagar_canal(&self, chat_ref: &ChatRef) -> Result<(), String> {
+        let canal = input_channel_de(chat_ref)?;
+        let req = tl::functions::channels::DeleteChannel { channel: canal };
+        match timeout(Duration::from_secs(25), self.client.invoke(&req)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                let txt = e.to_string();
+                if txt.contains("CHANNEL_INVALID") || txt.contains("CHANNEL_PRIVATE") {
+                    Ok(())
+                } else {
+                    Err(traduzir_erro_tg(&txt))
+                }
+            }
+            Err(_) => Err("Tempo esgotado ao apagar canal no Telegram.".to_string()),
+        }
     }
 
     /// Renomeia um canal privado existente.
@@ -2879,6 +2955,36 @@ impl StorageBackend {
         }
     }
 
+    /// Garante a existencia do canal de uso `InfinityDisk` (caixa de entrada -> `/InfinityDisk/`).
+    ///
+    /// # Errors
+    /// Retorna erro se a criacao do canal falhar.
+    pub async fn ensure_inbox_channel(&self) -> Result<(ChatRef, bool), String> {
+        match self {
+            Self::Telegram(tg) => tg.ensure_inbox_channel().await,
+            Self::Memoria(mem) => {
+                let existente = mem.estado.lock().ok().and_then(|g| {
+                    g.canais
+                        .values()
+                        .find(|c| c.title.eq_ignore_ascii_case(INBOX_CHANNEL_TITLE))
+                        .cloned()
+                });
+                if let Some(c) = existente {
+                    return Ok((
+                        ChatRef {
+                            kind: "channel".to_string(),
+                            id: Some(c.id),
+                            hash: Some(c.hash),
+                        },
+                        false,
+                    ));
+                }
+                let chat_ref = self.criar_canal(INBOX_CHANNEL_TITLE).await?;
+                Ok((chat_ref, true))
+            }
+        }
+    }
+
     /// Cria um canal privado para uma pasta da raiz.
     ///
     /// # Errors
@@ -2895,6 +3001,26 @@ impl StorageBackend {
                     id: Some(id),
                     hash: Some(hash),
                 })
+            }
+        }
+    }
+
+    /// Apaga permanentemente um canal privado e suas mensagens no Telegram.
+    ///
+    /// # Errors
+    /// Retorna erro se a exclusao falhar.
+    pub async fn apagar_canal(&self, chat_ref: &ChatRef) -> Result<(), String> {
+        match self {
+            Self::Telegram(tg) => tg.apagar_canal(chat_ref).await,
+            Self::Memoria(mem) => {
+                let pre = format!("{}:", prefixo_cache(Some(chat_ref)));
+                if let Ok(mut g) = mem.estado.lock() {
+                    if let Some(id) = chat_ref.id.as_deref() {
+                        g.canais.remove(id);
+                    }
+                    g.msgs.retain(|k, _| !k.starts_with(&pre));
+                }
+                Ok(())
             }
         }
     }

@@ -2,15 +2,19 @@
 //! Compativel com `meta.pastas` de `src/pastas.js`.
 
 use crate::index_store::{base_of, key_of, norm, parent_of, tag_parte, ChatRef, IndexStore, Parte};
-use crate::sync::{caminho_livre, nome_seguro, PASTA_RAIZ};
-use crate::telegram::StorageBackend;
+use crate::sync::{caminho_livre, nome_seguro, PASTA_RAIZ_LEGADA};
+use crate::telegram::{MensagemMidia, StorageBackend, INBOX_CHANNEL_TITLE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const ESPERA_LEGENDA_MS: u64 = 10 * 60 * 1000;
+const MAX_CONCORRENCIA_PASTAS: usize = 4;
 
 /// Registro de uma pasta-canal persistido em `index.meta.pastas[chave]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +32,26 @@ pub struct EntradaPasta {
     pub off: bool,
     #[serde(default)]
     pub apagado: bool,
+}
+
+/// Item de arquivo exibido ao expandir uma pasta no painel para selecao multipla.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArquivoPasta {
+    pub path: String,
+    pub rel_path: String,
+    pub nome: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub cifrado: bool,
+}
+
+/// Resultado da exclusao em lote de arquivos selecionados.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoApagarBulk {
+    pub removidos: usize,
+    pub mensagens_apagadas: usize,
 }
 
 /// Resumo exibido no painel "Pastas = canais privados".
@@ -57,10 +81,37 @@ pub fn topo(p: &str) -> Option<String> {
         return None;
     }
     let t = format!("/{seg}");
-    if key_of(&t) == key_of(PASTA_RAIZ) {
+    if key_of(&t) == key_of(PASTA_RAIZ_LEGADA) {
         return None;
     }
     Some(t)
+}
+
+/// Retorna `true` se a pasta raiz `top` pertence a uma conversa sincronizada (`meta.sync.chats`).
+#[must_use]
+pub fn eh_pasta_sync(index: &IndexStore, top: &str) -> bool {
+    let k = key_of(top);
+    if k == key_of(PASTA_RAIZ_LEGADA) {
+        return true;
+    }
+    let Some(chats) = index
+        .meta
+        .get("sync")
+        .and_then(|s| s.get("chats"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    chats.values().any(|c| {
+        if let Some(fp) = c.get("folderPath").and_then(Value::as_str) {
+            if key_of(fp) == k {
+                return true;
+            }
+        }
+        c.get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|t| key_of(&format!("/{}", nome_seguro(t, "Conversa"))) == k)
+    })
 }
 
 /// Carrega o mapa `meta.pastas` do indice.
@@ -112,6 +163,43 @@ pub fn por_canal<'a, S: BuildHasher>(
         .find(|(_, e)| e.chat_ref.id.as_deref() == Some(canal_id))
 }
 
+/// Garante que o canal de uso `InfinityDisk` exista e esteja montado na raiz como `/InfinityDisk/`.
+///
+/// # Errors
+/// Retorna erro se nao conseguir criar o canal no Telegram ou a pasta no indice.
+pub async fn garantir_pasta_inbox(
+    storage: &StorageBackend,
+    index: &mut IndexStore,
+) -> Result<(EntradaPasta, bool), String> {
+    let pasta_inbox = format!("/{INBOX_CHANNEL_TITLE}");
+    let chave = key_of(&pasta_inbox);
+    let mut mapa = ler_mapa(index);
+    if let Some(e) = mapa.get(&chave).cloned() {
+        if !e.off && !e.apagado {
+            if index.get(&e.path).is_none() {
+                let _ = index.mkdirp(&e.path, true).map_err(|err| err.to_string())?;
+            }
+            return Ok((e, false));
+        }
+    }
+    let (chat_ref, criado) = storage.ensure_inbox_channel().await?;
+    let _ = index
+        .mkdirp(&pasta_inbox, true)
+        .map_err(|err| err.to_string())?;
+    let ent = EntradaPasta {
+        path: pasta_inbox,
+        title: INBOX_CHANNEL_TITLE.to_string(),
+        chat_ref,
+        last_id: 0,
+        at: agora_ms(),
+        off: false,
+        apagado: false,
+    };
+    mapa.insert(chave, ent.clone());
+    gravar_mapa(index, &mapa);
+    Ok((ent, criado))
+}
+
 /// Resolve ou cria o canal privado onde gravar um novo arquivo em `p` (`None` = canal principal).
 ///
 /// # Errors
@@ -125,7 +213,12 @@ pub async fn canal_para(
         return Ok(None);
     };
     if norm(p) == top {
-        return Ok(None);
+        let mapa = ler_mapa(index);
+        let inbox_key = key_of(&format!("/{INBOX_CHANNEL_TITLE}"));
+        return Ok(mapa
+            .get(&inbox_key)
+            .filter(|e| !e.off && !e.apagado)
+            .map(|e| e.chat_ref.clone()));
     }
     if !index
         .get(&top)
@@ -233,6 +326,139 @@ pub fn antes_de_apagar(index: &mut IndexStore, p: &str) -> bool {
     ent.at = agora_ms();
     gravar_mapa(index, &mapa);
     true
+}
+
+/// Apaga uma pasta-canal especifica: se `apagar_no_telegram` for `true`, exclui tambem o canal
+/// privado e todas as mensagens no Telegram (limpeza 100%); se `false`, remove so do disco/indice
+/// mantendo o canal protegido no Telegram (`off = true`).
+///
+/// # Errors
+/// Retorna erro se a pasta nao existir ou se a exclusao do canal no Telegram falhar.
+pub async fn apagar_pasta(
+    storage: &StorageBackend,
+    index: &mut IndexStore,
+    chave: &str,
+    apagar_no_telegram: bool,
+) -> Result<(EntradaPasta, Vec<Parte>), String> {
+    let mut mapa = ler_mapa(index);
+    let Some(mut ent) = mapa.get(chave).cloned() else {
+        return Err("Pasta nao encontrada.".to_string());
+    };
+    if apagar_no_telegram && !ent.apagado {
+        storage.apagar_canal(&ent.chat_ref).await?;
+    }
+    let mut restos_outros = Vec::new();
+    if index.get(&ent.path).is_some() {
+        let removidas = index.remove(&ent.path).map_err(|e| e.to_string())?;
+        if apagar_no_telegram {
+            for pt in removidas {
+                let mesmo_canal =
+                    pt.chat.as_ref().and_then(|c| c.id.as_deref()) == ent.chat_ref.id.as_deref();
+                if !mesmo_canal {
+                    restos_outros.push(pt);
+                }
+            }
+        }
+    }
+    if apagar_no_telegram {
+        mapa.remove(chave);
+    } else {
+        ent.off = true;
+        ent.at = agora_ms();
+        mapa.insert(chave.to_string(), ent.clone());
+    }
+    gravar_mapa(index, &mapa);
+    Ok((ent, restos_outros))
+}
+
+/// Lista todos os arquivos dentro de uma pasta-canal (para selecao granular/bulk na interface).
+///
+/// # Errors
+/// Retorna erro se a pasta nao existir no mapa nem no indice.
+pub fn listar_arquivos_pasta(index: &IndexStore, chave: &str) -> Result<Vec<ArquivoPasta>, String> {
+    let mapa = ler_mapa(index);
+    let pasta_path = mapa
+        .get(chave)
+        .map(|e| e.path.clone())
+        .or_else(|| index.get(chave).map(|n| n.path.clone()))
+        .ok_or_else(|| "Pasta nao encontrada.".to_string())?;
+    let caminhos = index.arquivos_sob(&pasta_path).map_err(|e| e.to_string())?;
+    let prefixo = format!("{}/", pasta_path.trim_end_matches('/'));
+    let mut itens = Vec::with_capacity(caminhos.len());
+    for caminho in caminhos {
+        let Some(no) = index.get(&caminho) else {
+            continue;
+        };
+        let rel = caminho
+            .strip_prefix(&prefixo)
+            .unwrap_or(&caminho)
+            .to_string();
+        itens.push(ArquivoPasta {
+            nome: base_of(&caminho),
+            rel_path: rel,
+            path: caminho,
+            size: no.size.unwrap_or(0),
+            mtime: no.mtime,
+            cifrado: no.esta_cifrado(),
+        });
+    }
+    itens.sort_by_key(|a| a.rel_path.to_lowercase());
+    Ok(itens)
+}
+
+/// Remove varios arquivos selecionados em lote do indice local e apaga suas mensagens orfas no Telegram.
+///
+/// # Errors
+/// Retorna erro se a lista estiver vazia ou se a exclusao no Telegram falhar.
+pub async fn apagar_arquivos_bulk(
+    storage: &StorageBackend,
+    index: &mut IndexStore,
+    caminhos: &[String],
+) -> Result<ResultadoApagarBulk, String> {
+    if caminhos.is_empty() {
+        return Err("Selecione pelo menos um arquivo para apagar.".to_string());
+    }
+    let mut removidos = 0usize;
+    let mut partes_removidas = Vec::new();
+    for p in caminhos {
+        let n = norm(p);
+        if n == "/" {
+            continue;
+        }
+        if let Ok(pts) = index.remove(&n) {
+            removidos += 1;
+            partes_removidas.extend(pts);
+        }
+    }
+    let usadas = index.used_tags();
+    let mut grupos: HashMap<String, (Option<ChatRef>, Vec<i64>)> = HashMap::new();
+    for pt in partes_removidas {
+        if pt.chat.is_some() && pt.dono != Some(true) {
+            continue;
+        }
+        if usadas.contains(&tag_parte(&pt)) {
+            continue;
+        }
+        let k = pt.chat.as_ref().map_or_else(String::new, |c| {
+            serde_json::to_string(c).unwrap_or_default()
+        });
+        grupos
+            .entry(k)
+            .or_insert_with(|| (pt.chat.clone(), Vec::new()))
+            .1
+            .push(pt.msg_id);
+    }
+    let mut mensagens_apagadas = 0usize;
+    for (_k, (chat_ref, mut ids)) in grupos {
+        ids.sort_unstable();
+        ids.dedup();
+        storage.delete_messages(&ids, chat_ref.as_ref()).await?;
+        mensagens_apagadas += ids.len();
+    }
+    Ok(ResultadoApagarBulk {
+        removidos,
+        mensagens_apagadas,
+    })
 }
 
 /// Reativa uma pasta-canal anteriormente removida da unidade.
@@ -524,17 +750,16 @@ fn destino_msg_canal(
     Ok(Some(destino))
 }
 
-async fn importar_um_canal(
-    storage: &StorageBackend,
+fn aplicar_msgs_canal(
     index: &mut IndexStore,
     ent: &mut EntradaPasta,
+    msgs: Vec<MensagemMidia>,
     conhecidas: &mut HashSet<String>,
 ) -> Result<(usize, bool), String> {
     if index.get(&ent.path).is_none() {
         let _ = index.mkdirp(&ent.path, true).map_err(|e| e.to_string())?;
     }
     let ck = format!("c{}", ent.chat_ref.id.as_deref().unwrap_or(""));
-    let msgs = storage.varrer_canal(&ent.chat_ref, ent.last_id).await?;
     let (mut maior, mut menor_adiado, mut novos, agora) =
         (ent.last_id, i64::MAX, 0usize, agora_ms());
     for m in msgs {
@@ -586,7 +811,8 @@ async fn importar_um_canal(
     Ok((novos, alterou))
 }
 
-/// Importa arquivos enviados diretamente nos canais-pasta (pelo celular, por exemplo).
+/// Importa arquivos novos de todos os canais-pasta em paralelo (`Semaphore` de 4 permissoes)
+/// usando cursor incremental `last_id`, atualizando o indice em lote.
 ///
 /// # Errors
 /// Retorna erro se a varredura de canal ou gravacao no indice falhar.
@@ -603,18 +829,34 @@ pub async fn importar(
         }
     }
     let mut mapa = ler_mapa(index);
-    let chaves: Vec<String> = mapa.keys().cloned().collect();
+    let ativos: Vec<(String, ChatRef, i64)> = mapa
+        .iter()
+        .filter(|(_, e)| !e.off)
+        .map(|(k, e)| (k.clone(), e.chat_ref.clone(), e.last_id))
+        .collect();
+    let sem = Arc::new(Semaphore::new(MAX_CONCORRENCIA_PASTAS));
+    let mut tarefas: JoinSet<(String, Result<Vec<MensagemMidia>, String>)> = JoinSet::new();
+    for (k, chat_ref, last_id) in ativos {
+        let st = storage.clone();
+        let sem_c = Arc::clone(&sem);
+        tarefas.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return (k, Err("Semaforo de pastas fechado.".to_string()));
+            };
+            let res = st.varrer_canal(&chat_ref, last_id).await;
+            (k, res)
+        });
+    }
     let mut total = 0usize;
     let mut logs = Vec::new();
     let mut alterou = false;
-    for k in chaves {
+    while let Some(joined) = tarefas.join_next().await {
+        let (k, res) = joined.map_err(|e| format!("Task de pasta falhou: {e}"))?;
+        let msgs = res?;
         let Some(mut ent) = mapa.get(&k).cloned() else {
             continue;
         };
-        if ent.off {
-            continue;
-        }
-        let (novos, mudou) = importar_um_canal(storage, index, &mut ent, &mut conhecidas).await?;
+        let (novos, mudou) = aplicar_msgs_canal(index, &mut ent, msgs, &mut conhecidas)?;
         if mudou {
             mapa.insert(k, ent.clone());
             alterou = true;
@@ -781,6 +1023,98 @@ mod tests {
         let reat = reativar(&mut idx, "/celular")?;
         assert!(!reat.off);
         assert!(idx.get("/Celular").is_some());
+        Ok(())
+    }
+
+    fn injetar_arq_pasta(
+        mem: &MemoriaStorage,
+        idx: &mut IndexStore,
+        canal: &ChatRef,
+        path: &str,
+        dados: Vec<u8>,
+    ) -> Result<(), String> {
+        let nome = base_of(path);
+        let size = dados.len() as u64;
+        let mid = mem.injetar_mensagem(
+            Some(canal),
+            &nome,
+            "application/octet-stream",
+            "",
+            dados,
+            1_700_000_000,
+        );
+        let pt = Parte {
+            msg_id: mid,
+            size,
+            chat: Some(canal.clone()),
+            dono: Some(true),
+            cx: None,
+            thumb: None,
+        };
+        idx.put_file(path, size, vec![pt], None)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apagar_completo_e_bulk_removem_mensagens_indice_e_canal() -> Result<(), String> {
+        let mem = Arc::new(MemoriaStorage::novo());
+        let backend = StorageBackend::Memoria(Arc::clone(&mem));
+        let mut idx = IndexStore::new(PathBuf::from("/tmp/pastas-del100.json"));
+        idx.mkdir("/Temp").map_err(|e| e.to_string())?;
+        let canal = canal_para(&backend, &mut idx, "/Temp/a.bin")
+            .await?
+            .ok_or_else(|| "canal ausente".to_string())?;
+        injetar_arq_pasta(&mem, &mut idx, &canal, "/Temp/a.bin", vec![1, 2, 3])?;
+        injetar_arq_pasta(&mem, &mut idx, &canal, "/Temp/b.bin", vec![4, 5])?;
+
+        let arqs = listar_arquivos_pasta(&idx, "/temp")?;
+        assert_eq!(arqs.len(), 2);
+
+        let bulk = apagar_arquivos_bulk(&backend, &mut idx, &["/Temp/b.bin".to_string()]).await?;
+        assert_eq!(bulk.removidos, 1);
+        assert_eq!(bulk.mensagens_apagadas, 1);
+        assert!(idx.get("/Temp/b.bin").is_none());
+        assert!(idx.get("/Temp/a.bin").is_some());
+
+        let (ent, _) = apagar_pasta(&backend, &mut idx, "/temp", true).await?;
+        assert_eq!(ent.path, "/Temp");
+        assert!(idx.get("/Temp").is_none());
+        assert_eq!(lista(&idx).len(), 0);
+        assert!(!backend.canal_existe(&canal).await);
+        assert_eq!(mem.total_mensagens(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canal_inbox_infinitydisk_separado_do_canal_logs() -> Result<(), String> {
+        let mem = Arc::new(MemoriaStorage::novo());
+        let backend = StorageBackend::Memoria(Arc::clone(&mem));
+        let mut idx = IndexStore::new(PathBuf::from("/tmp/pastas-inbox.json"));
+
+        let (ent, criado) = garantir_pasta_inbox(&backend, &mut idx).await?;
+        assert!(criado);
+        assert_eq!(ent.path, "/InfinityDisk");
+        assert!(idx.get("/InfinityDisk").is_some());
+
+        // Arquivo enviado em /InfinityDisk/foto.jpg vai para o canal de uso InfinityDisk.
+        let dest = canal_para(&backend, &mut idx, "/InfinityDisk/foto.jpg")
+            .await?
+            .ok_or_else(|| "canal inbox ausente".to_string())?;
+        assert_eq!(dest.id, ent.chat_ref.id);
+
+        // Arquivo enviado pelo celular no canal InfinityDisk aparece em /InfinityDisk/ no disco.
+        mem.injetar_mensagem(
+            Some(&ent.chat_ref),
+            "celular.jpg",
+            "image/jpeg",
+            "",
+            vec![7, 8, 9],
+            1_700_000_000,
+        );
+        let (novos, _) = importar(&backend, &mut idx).await?;
+        assert_eq!(novos, 1);
+        assert!(idx.get("/InfinityDisk/celular.jpg").is_some());
         Ok(())
     }
 }
