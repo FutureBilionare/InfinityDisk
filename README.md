@@ -14,6 +14,12 @@
   <a href="../../releases/latest/download/InfinityDisk-0.10.1-linux.tar.xz"><b>⬇ Linux (.tar.xz)</b></a>
 </p>
 
+## Interface
+
+![Painel do InfinityDisk](docs/imagens/painel.jpg)
+
+![Opções do InfinityDisk](docs/imagens/opcoes.jpg)
+
 ## Recursos
 
 - **Login por QR Code ou telefone** (com suporte a verificação em duas etapas).
