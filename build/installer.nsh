@@ -1,4 +1,4 @@
-﻿; Instala o WinFsp junto com o InfinityDisk (necessário para a unidade sem limite de tamanho).
+; Instala o WinFsp junto com o InfinityDisk (necessário para a unidade sem limite de tamanho).
 ; Só instala se ainda não existir. O Windows pede permissão de administrador para o WinFsp.
 !macro customInstall
   ; Garante pastas temporarias do sistema (corrige erro MSI 2203 / 1603 em Windows customizado como KernelOS)

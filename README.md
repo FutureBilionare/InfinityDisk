@@ -23,7 +23,7 @@
 - **Login por QR Code ou telefone** (com suporte a verificação em duas etapas).
 - **Envio direto em fluxo:** divide arquivos maiores que 2 GB automaticamente sem encher o disco local.
 - **Pastas = canais privados:** cada pasta criada na raiz vira um canal privado no Telegram (e canais privados existentes viram pastas).
-- **Sincronização de conversas:** importa arquivos de Mensagens Salvas, grupos e canais para `/Telegram/<conversa>` sem reenviar nada.
+- **Sincronização de conversas:** importa arquivos de Mensagens Salvas, grupos e canais para uma pasta com o nome da conversa na raiz sem reenviar nada.
 - **Criptografia opcional (AES-256-CTR):** cifra os arquivos no PC antes de enviar.
 - **Interface compacta sem scroll:** fundo preto puro com cor de destaque personalizável em **Opções**.
 - **Suporte nativo a Windows (rclone + WinFsp) e Linux/Kubuntu (rclone + FUSE3).**
@@ -36,9 +36,8 @@ Baixe o arquivo `x64-setup.exe` na [página de Releases](../../releases/latest).
 
 ```bash
 sudo apt install rclone fuse3
-tar -xf InfinityDisk-0.10.1-linux.tar.xz
-cd InfinityDisk-0.10.1
-./rodar.sh
+chmod +x InfinityDisk_*_amd64.AppImage
+./InfinityDisk_*_amd64.AppImage
 ```
 
 Para compilar a partir do código com sua própria chave de `my.telegram.org`:
