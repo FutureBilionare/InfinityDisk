@@ -21,6 +21,34 @@ permissions:
   contents: write
 
 jobs:
+  check-nsis:
+    runs-on: windows-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          New-Item -Type Directory -Force src-tauri/vendor,src-tauri/target/release/bundle/nsis
+          Copy-Item "$env:WINDIR\System32\whoami.exe" "src-tauri/vendor/rclone-$version.exe"
+          @'
+          Unicode true
+          RequestExecutionLevel user
+          OutFile "target\release\bundle\nsis\test-setup.exe"
+          !include "nsis-hooks.nsh"
+          Section
+            !insertmacro NSIS_HOOK_PREINSTALL
+            SetOutPath "$INSTDIR\vendor"
+            File "vendor\rclone-*.exe"
+          SectionEnd
+          '@ | Set-Content src-tauri/test.nsi
+          Invoke-WebRequest https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip -OutFile nsis.zip
+          Expand-Archive nsis.zip nsis
+          $compiler = Get-ChildItem nsis -Recurse -Filter makensis.exe | Select-Object -First 1
+          & $compiler.FullName "/DVERSION=$version" src-tauri/test.nsi
+          if ($LASTEXITCODE) { throw 'NSIS compile failed' }
+          ./.github/test-windows-update.ps1 -Fixture
+
   check-rust:
     runs-on: ubuntu-24.04
     steps:
@@ -56,7 +84,7 @@ jobs:
           cargo test
 
   build-tauri:
-    needs: check-rust
+    needs: [check-rust, check-nsis]
     strategy:
       fail-fast: false
       matrix:
