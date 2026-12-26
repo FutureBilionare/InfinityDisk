@@ -1,3 +1,4 @@
+param([switch]$Fixture)
 $ErrorActionPreference = 'Stop'
 $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
 $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
@@ -21,13 +22,15 @@ try {
     } catch [System.Management.Automation.MethodInvocationException] {
         Write-Host 'Confirmed legacy helper cannot be opened for writing'
     }
+    $env:INFINITY_INSTALL_TEST = "1"
     $install = Start-Process $setup.FullName -ArgumentList "/S /D=$root" -PassThru -Wait
+    Get-Content "$env:TEMP\infinity-test.log"
     if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
     if ((Get-FileHash $target).Hash -ne (Get-FileHash "src-tauri/vendor/rclone-$version.exe").Hash) {
         throw 'Installed helper differs from the bundled copy'
     }
     if (!$mount.HasExited -or $other.HasExited) { throw "Wrong process state. Mount exited=$($mount.HasExited), unrelated exited=$($other.HasExited)" }
-    & $target version
+    if ($Fixture) { & $target } else { & $target version }
     if ($LASTEXITCODE -ne 0) { throw 'Installed rclone failed to run' }
 } finally {
     $lock.Dispose()
