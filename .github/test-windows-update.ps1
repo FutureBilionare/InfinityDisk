@@ -26,7 +26,7 @@ try {
     if ((Get-FileHash $target).Hash -ne (Get-FileHash "src-tauri/vendor/rclone-$version.exe").Hash) {
         throw 'Installed helper differs from the bundled copy'
     }
-    if (!$mount.HasExited -or $other.HasExited) { throw 'Installer did not isolate the InfinityDisk mount' }
+    if (!$mount.HasExited -or $other.HasExited) { throw "Wrong process state. Mount exited=$($mount.HasExited), unrelated exited=$($other.HasExited)" }
     & $target version
     if ($LASTEXITCODE -ne 0) { throw 'Installed rclone failed to run' }
 } finally {

@@ -3,11 +3,18 @@
 !macro NSIS_HOOK_PREINSTALL
   Push $0
   Push $1
+  infinitydisk_retry:
   System::Call 'kernel32::SetEnvironmentVariableW(w "INFINITY_VENDOR", w "$INSTDIR\vendor") i.r0'
   StrCmp $0 0 infinitydisk_check
-  nsExec::ExecToLog /TIMEOUT=20000 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter 'Name LIKE ''rclone%.exe''' | Where-Object { $$_.ExecutablePath -and [IO.Path]::GetDirectoryName($$_.ExecutablePath) -eq $$env:INFINITY_VENDOR -and $$_.Name -match '^rclone(-[0-9.]+)?[.]exe$$' -and $$_.CommandLine -match ' mount :webdav: [a-z]: --webdav-url=http://127[.]0[.]0[.]1:[0-9]+/' } | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId -ErrorAction SilentlyContinue; if ($$p -and $$p.Path -eq $$_.ExecutablePath) { $$p.Kill(); if (!$$p.WaitForExit(10000)) { exit 1 } } }"`
+  ; Use CIM across bitness. Process.Path may be null for a 64-bit child.
+  nsExec::ExecToLog /TIMEOUT=20000 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter 'Name LIKE ''rclone%.exe''' | Where-Object { $$_.ExecutablePath -and [IO.Path]::GetDirectoryName($$_.ExecutablePath) -eq $$env:INFINITY_VENDOR -and $$_.Name -match '^rclone(-[0-9.]+)?[.]exe$$' -and $$_.CommandLine -match ' mount :webdav: [a-z]: --webdav-url=http://127[.]0[.]0[.]1:[0-9]+/' } | ForEach-Object { $$p = Get-Process -Id $$_.ProcessId ; if ((Invoke-CimMethod -InputObject $$_ -MethodName Terminate).ReturnValue -ne 0 -or !$$p.WaitForExit(10000)) { exit 1 } }"`
   Pop $0
   DetailPrint "InfinityDisk: verificacao da unidade anterior ($0)"
+  StrCmp $0 1 0 infinitydisk_check
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Nao foi possivel encerrar a montagem anterior. Feche a unidade e tente novamente." /SD IDCANCEL IDRETRY infinitydisk_retry
+  Pop $1
+  Pop $0
+  Abort
   infinitydisk_check:
   StrCpy $1 20
   infinitydisk_probe:
