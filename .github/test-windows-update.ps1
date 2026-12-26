@@ -7,12 +7,12 @@ $vendor = New-Item -ItemType Directory -Path "$root\vendor" -Force
 $legacy = "$vendor\rclone.exe"
 $target = "$vendor\rclone-$version.exe"
 # Keep an exclusive handle open, reproducing the failure of the old FileOpen probe.
-$fixture = "$vendor\rclone-0.12.0.exe"
+$fixtureExe = "$vendor\rclone-0.12.0.exe"
 Set-Content "$root\fixture.cs" 'class Fixture { static void Main() { System.Threading.Thread.Sleep(120000); } }'
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$fixture" "$root\fixture.cs"
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$fixtureExe" "$root\fixture.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to create process fixture' }
-$mount = Start-Process $fixture -ArgumentList 'mount :webdav: T: --webdav-url=http://127.0.0.1:8080/' -PassThru
-$other = Start-Process $fixture -ArgumentList 'version' -PassThru
+$mount = Start-Process $fixtureExe -ArgumentList 'mount :webdav: T: --webdav-url=http://127.0.0.1:8080/' -PassThru
+$other = Start-Process $fixtureExe -ArgumentList 'version' -PassThru
 $lock = [IO.File]::Open($legacy, 'CreateNew', 'ReadWrite', 'None')
 try {
     try {
