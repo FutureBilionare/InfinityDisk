@@ -112,7 +112,7 @@ async fn montar(
 
 #[tauri::command]
 async fn desmontar(state: State<'_, AppState>) -> Result<bool, String> {
-    state.engine.unmount().await;
+    state.engine.unmount().await?;
     Ok(true)
 }
 

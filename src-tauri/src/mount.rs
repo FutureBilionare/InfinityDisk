@@ -785,15 +785,18 @@ impl Mounter {
     }
 
     /// Desmonta a unidade e encerra apenas o processo `rclone` iniciado por esta instancia.
-    pub async fn unmount(&mut self) {
-        let letter = self.letter.take();
-        let mode = self.mode.take();
+    pub async fn unmount(&mut self) -> Result<(), String> {
+        let letter = self.letter.clone();
+        let mode = self.mode;
         if mode == Some(ModoMontagem::Netuse) {
             if let Some(ref l) = letter {
                 let mut net = Command::new("net");
                 net.args(["use", &format!("{l}:"), "/delete", "/y"]);
                 ocultar_janela_win(&mut net);
-                let _ = net.status().await;
+                let status = net.status().await.map_err(|e| e.to_string())?;
+                if !status.success() && drive_exists(l).await {
+                    return Err(format!("Nao foi possivel desconectar {l}:"));
+                }
             }
         }
         if cfg!(target_os = "linux") {
@@ -810,10 +813,19 @@ impl Mounter {
                 }
             }
         }
-        if let Some(mut ch) = self.child.take() {
-            let _ = ch.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(3), ch.wait()).await;
+        if let Some(ch) = self.child.as_mut() {
+            if ch.try_wait().map_err(|e| e.to_string())?.is_none() {
+                let kill = ch.start_kill();
+                tokio::time::timeout(Duration::from_secs(10), ch.wait())
+                    .await
+                    .map_err(|_| format!("O rclone nao encerrou em 10 segundos: {kill:?}"))?
+                    .map_err(|e| format!("Erro ao aguardar o rclone: {e}"))?;
+            }
         }
+        self.child = None;
+        self.letter = None;
+        self.mode = None;
+        Ok(())
     }
 }
 

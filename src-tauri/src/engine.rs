@@ -326,7 +326,9 @@ fn rclone_hint_padrao() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let cand = dir.join("vendor").join("rclone.exe");
+    let cand = dir
+        .join("vendor")
+        .join(concat!("rclone-", env!("CARGO_PKG_VERSION"), ".exe"));
     cand.exists().then_some(cand)
 }
 
@@ -820,10 +822,13 @@ impl Engine {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let _ = eng_pastas.ciclo_pastas_rapido().await;
         });
-        if auto_mount {
+        let restaurar = self.marcador_montagem();
+        if auto_mount || (cfg!(windows) && restaurar.is_file()) {
             let eng = Arc::clone(self);
             tokio::spawn(async move {
-                let _ = eng.mount(None).await;
+                if eng.mount(None).await.is_ok() && cfg!(windows) {
+                    let _ = std::fs::remove_file(restaurar);
+                }
                 let _ = eng.refresh_letters().await;
             });
         }
@@ -1085,15 +1090,44 @@ impl Engine {
         Ok(self.estado().await)
     }
 
+    pub(crate) fn marcador_montagem(&self) -> PathBuf {
+        self.caminhos.pasta_config.join("remontar-apos-atualizacao")
+    }
+
+    pub(crate) async fn preparar_atualizacao(&self) -> Result<bool, String> {
+        let letra = {
+            let rt = self.rt.lock().await;
+            if rt.server.as_ref().is_some_and(|s| !s.ativas().is_empty()) {
+                return Err("Aguarde as transferencias terminarem antes de atualizar.".into());
+            }
+            rt.mounter.letter.clone()
+        };
+        let Some(letra) = letra else { return Ok(false) };
+        std::fs::write(self.marcador_montagem(), &letra).map_err(|e| e.to_string())?;
+        self.unmount().await?;
+        for _ in 0..20 {
+            if !crate::mount::drive_exists(&letra).await {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(format!(
+            "A unidade {letra}: ainda esta em uso. Atualizacao interrompida."
+        ))
+    }
+
     /// Desmonta a unidade virtual local.
-    pub async fn unmount(&self) {
+    pub async fn unmount(&self) -> Result<(), String> {
         let mut mounter = {
             let mut rt = self.rt.lock().await;
             let cache_dir = rt.mounter.cache_dir.clone();
             let hint = rt.mounter.rclone_hint.clone();
             std::mem::replace(&mut rt.mounter, Mounter::novo(hint, cache_dir))
         };
-        mounter.unmount().await;
+        if let Err(e) = mounter.unmount().await {
+            self.rt.lock().await.mounter = mounter;
+            return Err(e);
+        }
         {
             let mut rt = self.rt.lock().await;
             if matches!(rt.status, StatusApp::Montado) {
@@ -1101,6 +1135,7 @@ impl Engine {
             }
         }
         self.log("Unidade desmontada.").await;
+        Ok(())
     }
 
     /// Atualiza letras/pontos livres e emite estado.
@@ -1128,7 +1163,7 @@ impl Engine {
                 .filter(|_| rt.mounter.mode != Some(ModoMontagem::Rclone))
         };
         if let Some(letra) = precisa_remontar {
-            self.unmount().await;
+            self.unmount().await?;
             let _ = self.mount(Some(letra)).await?;
         }
         self.emitir_estado().await;
@@ -1818,7 +1853,7 @@ impl Engine {
             if ocupado {
                 return Ok(serde_json::json!({ "remontar": "depois" }));
             }
-            self.unmount().await;
+            self.unmount().await?;
             let _ = self.mount(letra_atual).await?;
             return Ok(serde_json::json!({ "remontar": "feito" }));
         }
@@ -1928,7 +1963,9 @@ impl Engine {
     pub async fn shutdown(&self) {
         self.sync_cancel.store(true, Ordering::Release);
         self.cancel_qr().await;
-        self.unmount().await;
+        if let Err(e) = self.unmount().await {
+            self.log(e).await;
+        }
         let sujo = self.rt.lock().await.indice_sujo;
         if sujo {
             let _ = self.backup_now().await;

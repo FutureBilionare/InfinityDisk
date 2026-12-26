@@ -286,13 +286,15 @@ async fn baixar_e_reiniciar(
         )
         .await
         .map_err(|e| format!("Falha ao baixar/instalar atualizacao: {e}"))?;
-    // The Windows installer must be able to overwrite vendor/rclone.exe.
-    if cfg!(windows) {
-        use tauri::Manager;
-        app.state::<crate::AppState>().engine.unmount().await;
+    use tauri::Manager;
+    let state = app.state::<crate::AppState>();
+    let remontar = cfg!(windows) && state.engine.preparar_atualizacao().await?;
+    if let Err(e) = upd.install(bytes) {
+        if remontar && state.engine.mount(None).await.is_ok() {
+            let _ = std::fs::remove_file(state.engine.marcador_montagem());
+        }
+        return Err(format!("Falha ao instalar atualização: {e}"));
     }
-    upd.install(bytes)
-        .map_err(|e| format!("Falha ao instalar atualização: {e}"))?;
     info.baixando = false;
     info.progresso_pct = 100;
     let _ = app.emit("atualizacao", &info);

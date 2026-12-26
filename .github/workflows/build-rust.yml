@@ -117,7 +117,9 @@ jobs:
         shell: pwsh
         run: |
           $cfg = Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json
-          $cfg.bundle | Add-Member -NotePropertyName resources -NotePropertyValue @("vendor/rclone.exe", "vendor/winfsp.msi") -Force
+          $helper = "rclone-$($cfg.version).exe"
+          Rename-Item src-tauri/vendor/rclone.exe $helper
+          $cfg.bundle | Add-Member -NotePropertyName resources -NotePropertyValue @("vendor/$helper", "vendor/winfsp.msi") -Force
           $cfg | ConvertTo-Json -Depth 10 | Set-Content src-tauri\tauri.conf.json -Encoding UTF8
 
       - name: Check signing key availability
@@ -141,6 +143,12 @@ jobs:
         with:
           projectPath: src-tauri
           args: ${{ matrix.args }}
+
+      - name: Test Windows upgrade with locked legacy helper
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./.github/test-windows-update.ps1
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
